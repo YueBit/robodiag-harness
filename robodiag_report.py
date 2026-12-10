@@ -209,6 +209,22 @@ def _embedded_logo() -> str:
     return ""
 
 
+def _embedded_ximai_font() -> str:
+    """Return a base64 @font-face for the bundled XiMaiTi (喜脉体) display face, or ''."""
+    try:
+        font = Path(__file__).with_name("ximaiti-regular.woff2")
+        if font.exists():
+            payload = base64.b64encode(font.read_bytes()).decode("ascii")
+            return (
+                "@font-face{font-family:'XiMaiTi';"
+                f"src:url(data:font/woff2;base64,{payload}) format('woff2');"
+                "font-weight:400 900;font-style:normal;font-display:swap}"
+            )
+    except OSError:
+        pass
+    return ""
+
+
 # Robodiag Studio visual language: purple primary #9B6FB0, Comfortaa headings,
 # slate-50 canvas with white rounded cards. Kept as a plain string so it does not
 # collide with f-string braces.
@@ -219,7 +235,7 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,'
 .wrap{max-width:960px;margin:0 auto;padding:2rem 1rem 4rem}
 .brand{display:flex;align-items:center;gap:.9rem;margin-bottom:1.4rem}
 .logo{height:38px;flex-shrink:0}
-h1{font-family:'Comfortaa',sans-serif;font-weight:700;color:var(--purple);font-size:1.7rem;margin:0}
+h1{font-family:'XiMaiTi','Comfortaa',sans-serif;font-weight:700;color:var(--purple);font-size:1.9rem;margin:0}
 .subtitle{color:var(--muted);font-size:.85rem;margin:.1rem 0 0}
 h2{font-family:'Comfortaa',sans-serif;font-weight:700;color:var(--purple-dark);font-size:1.05rem;margin:1.5rem 0 .5rem}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1rem 1.25rem;margin-bottom:1rem;box-shadow:0 1px 2px rgba(0,0,0,.04)}
@@ -298,7 +314,7 @@ def render_html(data: dict[str, Any]) -> str:
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Robodiag diagnostic report</title>
-<style>{_embedded_font()}{_REPORT_CSS}</style></head><body>
+<style>{_embedded_font()}{_embedded_ximai_font()}{_REPORT_CSS}</style></head><body>
 <div class="wrap">
 <div class="brand">
 <img class="logo" src="{_embedded_logo()}" alt="Robodiag" />
