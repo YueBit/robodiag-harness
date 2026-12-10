@@ -48,6 +48,13 @@ class TestReport(unittest.TestCase):
     def test_overall_is_worst_result(self):
         self.assertEqual(self._data()["overall"], "FAIL")
 
+    def test_overall_skip_does_not_degrade_below_pass(self):
+        data = rep.build_report_data([
+            _row(1, "imu", "PASS"),
+            _row(2, "baseline", "SKIP"),
+        ])
+        self.assertEqual(data["overall"], "PASS")
+
     def test_markdown_escapes_table_and_lists_evidence(self):
         md = rep.render_markdown(self._data())
         self.assertIn("a\\|b <x>", md)

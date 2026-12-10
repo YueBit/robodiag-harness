@@ -7,6 +7,7 @@ looks for degradation in the test history.
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 from collections import defaultdict
@@ -16,7 +17,6 @@ from typing import Any
 
 SEVERITY = {"PASS": 0, "NOT_SUPPORTED": 0, "SKIP": 1, "WARN": 2, "FAIL": 3}
 _BADGE = {"PASS": "✅", "NOT_SUPPORTED": "➖", "SKIP": "⏭️", "WARN": "⚠️", "FAIL": "❌"}
-_COLOR = {"PASS": "#1b8a3a", "NOT_SUPPORTED": "#777", "SKIP": "#777", "WARN": "#b36b00", "FAIL": "#c62828"}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -119,7 +119,13 @@ def _short(value: Any, limit: int = 300) -> str:
 
 def _overall(results: list[dict[str, Any]]) -> str:
     worst = max((SEVERITY.get(r["result"], 3) for r in results), default=0)
-    return {0: "PASS", 1: "SKIP", 2: "WARN", 3: "FAIL"}[worst]
+    # SKIP means "not enough evidence to judge", not a fault — it must not
+    # drag the overall verdict below PASS. Only WARN / FAIL degrade it.
+    if worst >= SEVERITY["FAIL"]:
+        return "FAIL"
+    if worst >= SEVERITY["WARN"]:
+        return "WARN"
+    return "PASS"
 
 
 def build_report_data(
@@ -175,40 +181,123 @@ def render_markdown(data: dict[str, Any]) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+def _embedded_font() -> str:
+    """Return a base64 @font-face for the bundled Comfortaa brand font, or '' when missing."""
+    try:
+        font = Path(__file__).with_name("Comfortaa.ttf")
+        if font.exists():
+            payload = base64.b64encode(font.read_bytes()).decode("ascii")
+            return (
+                "@font-face{font-family:'Comfortaa';"
+                f"src:url(data:font/truetype;base64,{payload}) format('truetype');"
+                "font-weight:100 900;font-style:normal}"
+            )
+    except OSError:
+        pass
+    return ""
+
+
+# Robodiag Studio visual language: purple primary #9B6FB0, Comfortaa headings,
+# slate-50 canvas with white rounded cards. Kept as a plain string so it does not
+# collide with f-string braces.
+_REPORT_CSS = """
+:root{--purple:#9B6FB0;--purple-dark:#7d5591;--bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--text:#1f2937;--muted:#64748b;--mono:'JetBrains Mono','Fira Code',ui-monospace,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,'Segoe UI',Roboto,system-ui,sans-serif;line-height:1.6;font-size:14px}
+.wrap{max-width:960px;margin:0 auto;padding:2rem 1rem 4rem}
+h1{font-family:'Comfortaa',sans-serif;font-weight:700;color:var(--purple);font-size:1.7rem;margin:0}
+.subtitle{color:var(--muted);font-size:.85rem;margin:0 0 1.25rem}
+h2{font-family:'Comfortaa',sans-serif;font-weight:700;color:var(--purple-dark);font-size:1.05rem;margin:1.5rem 0 .5rem}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1rem 1.25rem;margin-bottom:1rem;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.overall{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+.overall-label{font-family:'Comfortaa',sans-serif;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;font-size:.8rem}
+.counts{color:var(--muted);font-size:.85rem}
+.count{color:var(--muted);margin-right:.75rem}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top;font-size:.9rem}
+th{color:var(--muted);font-weight:600;font-size:.78rem;text-transform:uppercase;letter-spacing:.03em;border-bottom:2px solid var(--border)}
+tr:last-child td{border-bottom:none}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.74rem;font-weight:600;line-height:1.5;border:1px solid;white-space:nowrap}
+.badge.PASS{background:#ecfdf5;color:#15803d;border-color:#bbf7d0}
+.badge.WARN{background:#fffbeb;color:#b45309;border-color:#fde68a}
+.badge.FAIL{background:#fef2f2;color:#dc2626;border-color:#fecaca}
+.badge.SKIP{background:#f1f5f9;color:#64748b;border-color:#e2e8f0}
+.badge.NOT_SUPPORTED{background:#f8fafc;color:#94a3b8;border-color:#e2e8f0}
+code{font-family:var(--mono);background:#f1f5f9;padding:1px 5px;border-radius:4px;font-size:.85em}
+pre{background:#0f1117;color:#d7dae0;padding:1rem;border-radius:8px;overflow-x:auto;font-family:var(--mono);font-size:.85em;white-space:pre-wrap;margin:0}
+.mono{font-family:var(--mono);font-size:.85em}
+.muted{color:var(--muted)}
+.nowrap{white-space:nowrap}
+.meta{display:flex;gap:.75rem;padding:2px 0}
+.meta .muted{min-width:10rem}
+ul{margin:.4rem 0 .4rem 1.2rem;padding:0}
+ul li{margin:2px 0}
+.footer{margin-top:2rem;color:var(--muted);font-size:.78rem;text-align:center}
+"""
+
+
 def render_html(data: dict[str, Any]) -> str:
     esc = html.escape
+
+    def badge(result: str) -> str:
+        return f"<span class='badge {result}'>{esc(result)}</span>"
+
     rows = "".join(
-        f"<tr><td>{esc(r['test_id'])}</td><td>{esc(str(r.get('started_at', '')))}</td>"
-        f"<td style='color:{_COLOR.get(r['result'], '#000')};font-weight:600'>{esc(r['result'])}</td>"
-        f"<td>{r.get('duration_ms', 0)} ms</td><td>{esc(r['summary'])}</td></tr>"
+        f"<tr><td class='mono'>{esc(r['test_id'])}</td>"
+        f"<td class='nowrap muted'>{esc(str(r.get('started_at', '')))}</td>"
+        f"<td>{badge(r['result'])}</td>"
+        f"<td class='nowrap'>{r.get('duration_ms', 0)} ms</td>"
+        f"<td>{esc(r['summary'])}</td></tr>"
         for r in data["results"]
     )
+
+    counts = "".join(
+        badge(k) + f"<span class='count'>×{v}</span>"
+        for k, v in sorted(data["counts"].items())
+    ) or "<span class='muted'>no results</span>"
+
     evidence = ""
     for r in data["results"]:
-        if _flat_evidence(r.get("evidence")):
-            items = "".join(
+        items = _flat_evidence(r.get("evidence"))
+        if items:
+            lis = "".join(
                 f"<li><code>{esc(str(e.get('source', '?')))}</code> · {esc(str(e.get('metric', '?')))}: "
-                f"<code>{esc(_short(e.get('value')))}</code></li>" for e in _flat_evidence(r.get("evidence")))
-            evidence += f"<h3>{esc(r['test_id'])}</h3><ul>{items}</ul>"
+                f"<code>{esc(_short(e.get('value')))}</code></li>"
+                for e in items
+            )
+            evidence += f"<h2>{esc(r['test_id'])}</h2><ul>{lis}</ul>"
+
     alerts = "".join(f"<li><b>{esc(a['level'])}</b> {esc(a['message'])}</li>" for a in data["alerts"])
-    meta = "".join(f"<li>{esc(str(k))}: {esc(str(v))}</li>" for k, v in data["meta"].items())
-    conclusion = f"<h2>Diagnosis</h2><pre style='white-space:pre-wrap'>{esc(data['conclusion'].strip())}</pre>" if data["conclusion"] else ""
-    host = (f"<h2>Host resources</h2><pre>{esc(json.dumps(data['host'], indent=2, ensure_ascii=False))}</pre>"
-            if data["host"] else "")
+    meta = "".join(
+        f"<div class='meta'><span class='muted'>{esc(str(k))}</span><span>{esc(str(v))}</span></div>"
+        for k, v in data["meta"].items()
+    )
+    conclusion = (
+        f"<h2>Diagnosis</h2><div class='card'><pre>{esc(data['conclusion'].strip())}</pre></div>"
+        if data["conclusion"] else ""
+    )
+    host = (
+        f"<h2>Host resources</h2><div class='card'><pre>{esc(json.dumps(data['host'], indent=2, ensure_ascii=False))}</pre></div>"
+        if data["host"] else ""
+    )
+
     return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>RoboDiag report</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#222}}
-table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}
-th{{background:#f4f4f4}}code{{background:#f4f4f4;padding:1px 4px;border-radius:3px}}</style></head><body>
-<h1>RoboDiag diagnostic report</h1>
-<ul><li>Generated: {esc(data['generated_at'])}</li>
-<li>Overall: <b style="color:{_COLOR.get(data['overall'], '#000')}">{esc(data['overall'])}</b></li>{meta}</ul>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Robodiag diagnostic report</title>
+<style>{_embedded_font()}{_REPORT_CSS}</style></head><body>
+<div class="wrap">
+<h1>Robodiag</h1>
+<div class="subtitle">Diagnostic report · {esc(data['generated_at'])}</div>
+<div class="card overall"><div class="overall-label">Overall</div><div class="overall-value">{badge(data['overall'])}</div><div class="counts">{counts}</div></div>
+{meta and f'<div class="card">{meta}</div>'}
 {conclusion}
-{f'<h2>Trend alerts</h2><ul>{alerts}</ul>' if alerts else ''}
+{f'<h2>Trend alerts</h2><div class="card"><ul>{alerts}</ul></div>' if alerts else ''}
 <h2>Test results</h2>
-<table><tr><th>Test</th><th>When</th><th>Result</th><th>Duration</th><th>Summary</th></tr>{rows}</table>
-{f'<h2>Evidence</h2>{evidence}' if evidence else ''}
+<div class="card"><table><tr><th>Test</th><th>When</th><th>Result</th><th>Duration</th><th>Summary</th></tr>{rows}</table></div>
+{f'<h2>Evidence</h2><div class="card">{evidence}</div>' if evidence else ''}
 {host}
+<div class="footer">Robodiag · generated offline from measured evidence</div>
+</div>
 </body></html>
 """
 
