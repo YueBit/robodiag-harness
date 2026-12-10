@@ -482,5 +482,46 @@ class TestRdcdStrictValidation(unittest.TestCase):
         self.assertIn(errors[0], str(ctx.exception))
 
 
+class TestQyroQ1RdcdFile(unittest.TestCase):
+    """The shipped rdcd/qyro_q1.yaml loads and maps QYRO topics to capabilities."""
+
+    QYRO_TOPICS = {
+        "/aima/hal/joint/state": ["aimdk_msgs/msg/JointStateArray"],
+        "/aima/hal/bms/state": ["aimdk_msgs/msg/Bms"],
+        "/aima/hal/imu/state": ["sensor_msgs/msg/Imu"],
+        "/aima/mc/locomotion/velocity": ["aimdk_msgs/msg/McLocomotionVelocity"],
+        "/aima/hal/touch/state": ["aimdk_msgs/msg/TouchState"],
+    }
+
+    def _load(self) -> rdcd.Rdcd:
+        path = Path(__file__).resolve().parent / "rdcd" / "qyro_q1.yaml"
+        return rdcd.load_rdcd(path)
+
+    def test_loads_and_declares_qyro_capabilities(self):
+        r = self._load()
+        self.assertEqual(r.robot_id, "qyro_q1")
+        self.assertEqual(r.required_for_motion(), ["battery", "joint_states"])
+        self.assertEqual(r.get("joint_states").topic, "/aima/hal/joint/state")
+        self.assertEqual(r.get("battery").message_type, "aimdk_msgs/msg/Bms")
+
+    def test_all_declared_capabilities_available_on_qyro(self):
+        r = self._load()
+        for name in r.declared():
+            self.assertEqual(
+                rdcd.capability_status(r, name, self.QYRO_TOPICS),
+                rdcd.AVAILABLE,
+                name,
+            )
+
+    def test_joint_states_type_mismatch_detected(self):
+        r = self._load()
+        wrong = dict(self.QYRO_TOPICS)
+        wrong["/aima/hal/joint/state"] = ["sensor_msgs/msg/JointState"]
+        self.assertEqual(
+            rdcd.capability_status(r, "joint_states", wrong),
+            rdcd.TYPE_MISMATCH,
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

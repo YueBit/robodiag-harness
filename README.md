@@ -488,6 +488,37 @@ export OPENAI_API_KEY=sk-...
 
 Put `ROBODIAG_*` thresholds in `~/.robodiag/profiles/<name>.env` (same `KEY=VALUE` format as `~/.robodiag.env`) and start with `robodiag --profile <name>` (or `ROBODIAG_PROFILE=<name>`). Profile values are defaults: a variable already set in the real environment wins.
 
+## Robot integration — QYRO Q1
+
+`rdcd/qyro_q1.yaml` describes the QYRO Q1 humanoid, which publishes the `aimdk_msgs`
+message family rather than the standard `sensor_msgs` topics the tests used to assume.
+The health tests now normalize non-standard message shapes by declared type, so — with
+the RDCD loaded — `joint_states_health`, `battery_health`, `velocity_command_health` and
+`graph_health` read the QYRO interfaces directly (no bridge node required):
+
+| Capability | QYRO interface |
+|---|---|
+| joint_states | `/aima/hal/joint/state` — `aimdk_msgs/msg/JointStateArray` (500 Hz, best-effort) |
+| battery | `/aima/hal/bms/state` — `aimdk_msgs/msg/Bms` (mV/mA/%, temperature, status bits) |
+| imu | `/aima/hal/imu/state` — `sensor_msgs/msg/Imu` |
+| velocity_command | `/aima/mc/locomotion/velocity` — `aimdk_msgs/msg/McLocomotionVelocity` |
+| touch | `/aima/hal/touch/state` — `aimdk_msgs/msg/TouchState` |
+
+Prerequisites:
+
+1. The robot must be in **developer mode** (and **low-level motion mode** for joint/IMU
+data) — see the QYRO SDK quick-start guide. In standard mode the network port is
+closed and the ROS graph is not visible.
+2. Build at least `aimdk_msgs` (`colcon build --packages-select aimdk_msgs`) and point
+the launcher at that workspace so the message types can be imported:
+`ROBODIAG_WS=<sdk-install> ./robodiag --rdcd qyro_q1`.
+3. Match `ROS_DOMAIN_ID` with the robot and apply the SDK's FastDDS profile + kernel
+UDP buffer tuning on the host, otherwise the 500 Hz joint stream drops frames.
+
+Note: the software E-stop still publishes `geometry_msgs/Twist` to `/cmd_vel`, which
+QYRO does not consume. Treat it as **not effective on QYRO** until a `SetMcAction`
+(DAMPING_DEFAULT) stop backend is implemented; rely on the hardware E-stop instead.
+
 ## Reports, trends and offline analysis
 
 * `/report [md|html] [path]` exports this session's latest result per test (with timestamps), evidence, diagnosis and host info (default `~/.robodiag/reports/`).
@@ -538,6 +569,7 @@ RDCD decides which capabilities apply. The ROS graph provides the actual runtime
 | `robodiag_bag.py` | Offline rosbag2 (sqlite3) health analysis | No |
 | `robodiag` | Launcher | Shell / ROS environment |
 | `rdcd/mini_pupper_2.yaml` | First robot-specific RDCD | No |
+| `rdcd/qyro_q1.yaml` | QYRO Q1 (aimdk_msgs) robot-specific RDCD | No |
 
 The deterministic core, RDCD logic, and Jev routing can all be tested without a running ROS environment.
 

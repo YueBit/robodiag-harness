@@ -420,6 +420,144 @@ def compact(value: Any, limit: int = 12000) -> str:
     return json.dumps(envelope, ensure_ascii=False, default=str)
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Interface-shape normalization
+#
+# Health tests consume one canonical shape per capability (named joints, a
+# BatteryState-like dict, a Twist-like dict). Different robot families expose
+# the same capability under different ROS message types — e.g. QYRO's aimdk_msgs
+# versus the standard sensor_msgs. These helpers map a sampled message dict back
+# to that canonical shape, keyed by the ROS message type string, so the
+# deterministic tests stay generic and do not import rclpy. Pure stdlib,
+# unit-testable in plain CI.
+# ──────────────────────────────────────────────────────────────────────────────
+
+_JOINT_STATE_TYPES = ("sensor_msgs/msg/JointState",)
+_JOINT_STATE_ARRAY_TYPES = ("aimdk_msgs/msg/JointStateArray",)
+_BATTERY_STATE_TYPES = ("sensor_msgs/msg/BatteryState",)
+_BMS_TYPES = ("aimdk_msgs/msg/Bms",)
+_TWIST_TYPES = ("geometry_msgs/msg/Twist",)
+_MC_VELOCITY_TYPES = ("aimdk_msgs/msg/McLocomotionVelocity",)
+
+
+def normalize_joint_sample(type_name: str, sample: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Map a joint-state sample to ``{joint_name: {position, velocity, effort, ...}}``.
+
+    Understands both the standard ``sensor_msgs/msg/JointState`` (parallel arrays)
+    and QYRO's ``aimdk_msgs/msg/JointStateArray`` (a list of per-joint dicts).
+    Returns an empty dict when the message carries no recognizable joint data.
+    """
+    sample = sample or {}
+    if type_name in _JOINT_STATE_ARRAY_TYPES:
+        joints: dict[str, dict[str, Any]] = {}
+        for item in sample.get("joints") or []:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not name:
+                continue
+            joints[str(name)] = {
+                "position": _finite(item.get("position")),
+                "velocity": _finite(item.get("velocity")),
+                "effort": _finite(item.get("effort")),
+                "coil_temp": _finite(item.get("coil_temp")),
+                "motor_temp": _finite(item.get("motor_temp")),
+                "motor_vol": _finite(item.get("motor_vol")),
+            }
+        return joints
+    if type_name in _JOINT_STATE_TYPES:
+        names = sample.get("name") or []
+        positions = sample.get("position") or []
+        velocities = sample.get("velocity") or []
+        efforts = sample.get("effort") or []
+        joints = {}
+        for i, name in enumerate(names):
+            joints[str(name)] = {
+                "position": positions[i] if i < len(positions) else None,
+                "velocity": velocities[i] if i < len(velocities) else None,
+                "effort": efforts[i] if i < len(efforts) else None,
+            }
+        return joints
+    # Fall back to the derived per-joint map that to_builtin_message adds for
+    # standard JointState messages (kept for callers that pass raw samples).
+    derived = sample.get("_joints")
+    return dict(derived) if isinstance(derived, dict) and derived else {}
+
+
+def normalize_battery_sample(type_name: str, sample: dict[str, Any] | None) -> dict[str, Any]:
+    """Map a battery sample to a BatteryState-like dict (percentage 0..1, volts, amps).
+
+    QYRO's BMS message carries integer millivolt / milliampere / percent fields and
+    a bit-packed ``status`` word; those are converted to canonical units and to a
+    BatteryState power-supply status so battery_health and the SafetyGate keep
+    working unchanged.
+    """
+    sample = sample or {}
+    if type_name in _BMS_TYPES:
+        mv = _finite(sample.get("voltage"))                       # mV
+        ma = _finite(sample.get("current"))                       # mA, positive when charging
+        pct = _finite(sample.get("remaining_capacity_percentage"))  # 0..100
+        status = int(sample.get("status") or 0)
+        if status & (1 << 0):          # bit 0: charging flag
+            power_supply_status = 1    # BatteryState.POWER_SUPPLY_STATUS_CHARGING
+        elif status & (1 << 2):        # bit 2: discharging flag
+            power_supply_status = 2    # BatteryState.POWER_SUPPLY_STATUS_DISCHARGING
+        else:
+            power_supply_status = 0    # POWER_SUPPLY_STATUS_UNKNOWN
+        return {
+            "percentage": None if pct is None or pct < 0 else pct / 100.0,
+            "voltage": None if mv is None else mv / 1000.0,
+            "present": True,
+            "power_supply_status": power_supply_status,
+            "temperature": _finite(sample.get("temperature")),
+            "current": None if ma is None else ma / 1000.0,
+        }
+    if type_name in _BATTERY_STATE_TYPES:
+        pct = _finite(sample.get("percentage"))
+        return {
+            "percentage": None if pct is not None and pct < 0 else pct,
+            "voltage": _finite(sample.get("voltage")),
+            "present": bool(sample.get("present", False)),
+            "power_supply_status": int(sample.get("power_supply_status") or 0),
+            "temperature": _finite(sample.get("temperature")),
+            "current": _finite(sample.get("current")),
+        }
+    return {"present": False}
+
+
+def normalize_twist_sample(type_name: str, sample: dict[str, Any] | None) -> dict[str, Any]:
+    """Map a velocity sample to a Twist-like ``{"linear": {...}, "angular": {...}}`` dict.
+
+    QYRO's McLocomotionVelocity uses flat forward/lateral/angular scalars; they are
+    folded onto Twist's x/y/z slots so the velocity-command test reads one shape.
+    Missing axes are omitted so callers do not flag them as non-finite.
+    """
+    sample = sample or {}
+    if type_name in _MC_VELOCITY_TYPES:
+        linear: dict[str, Any] = {}
+        angular: dict[str, Any] = {}
+        if "forward_velocity" in sample:
+            linear["x"] = _finite(sample.get("forward_velocity"))
+        if "lateral_velocity" in sample:
+            linear["y"] = _finite(sample.get("lateral_velocity"))
+        if "angular_velocity" in sample:
+            angular["z"] = _finite(sample.get("angular_velocity"))
+        if "pitch_velocity" in sample and sample.get("pitch_velocity") is not None:
+            angular["y"] = _finite(sample.get("pitch_velocity"))
+        return {"linear": linear, "angular": angular}
+    if type_name in _TWIST_TYPES:
+        return {
+            "linear": dict(sample.get("linear") or {}),
+            "angular": dict(sample.get("angular") or {}),
+        }
+    # Unknown/empty type (generic mode without a discovered type): keep any
+    # Twist-shaped fields the sample already carries, otherwise nothing.
+    return {
+        "linear": dict(sample.get("linear") or {}),
+        "angular": dict(sample.get("angular") or {}),
+    }
+
+
 def flatten_numeric(value: Any, prefix: str = "", max_array_items: int = 64) -> dict[str, float]:
     """Flatten numeric leaves for statistics; large arrays are intentionally capped."""
     out: dict[str, float] = {}
@@ -1098,17 +1236,35 @@ class TestRunner:
         g = self.node.inspect_graph()
         topic_names = {x["name"] for x in g["topics"]}
         node_count = g["summary"]["nodes"]
+
+        # Under an RDCD the "core robot signal" is the declared joint-state topic,
+        # not the literal /joint_states convention (e.g. QYRO uses
+        # /aima/hal/joint/state). A robot whose RDCD declares no joint capability
+        # simply skips this signal check.
+        if self.rdcd is not None and not self.rdcd.has("joint_states"):
+            joint_topic = None
+            has_joint = True
+        else:
+            joint_topic = self._capability_topic("joint_states", "/joint_states")
+            has_joint = bool(joint_topic) and joint_topic in topic_names
+        if self.rdcd is not None and not self.rdcd.has("diagnostics"):
+            diag_topic = None
+            has_diag = True
+        else:
+            diag_topic = self._capability_topic("diagnostics", "/diagnostics")
+            has_diag = bool(diag_topic) and diag_topic in topic_names
+
         evidence = [
             asdict(Evidence("ros_graph", "node_count", node_count, now_iso())),
             asdict(Evidence("ros_graph", "topic_count", g["summary"]["topics"], now_iso())),
-            asdict(Evidence("ros_graph", "has_joint_states", "/joint_states" in topic_names, now_iso())),
-            asdict(Evidence("ros_graph", "has_diagnostics", "/diagnostics" in topic_names, now_iso())),
+            asdict(Evidence("ros_graph", "has_joint_states", has_joint, now_iso())),
+            asdict(Evidence("ros_graph", "has_diagnostics", has_diag, now_iso())),
         ]
         if node_count <= 1:
             return "FAIL", "Only the harness node is visible; robot graph appears absent.", evidence
-        if "/joint_states" not in topic_names:
-            return "WARN", "ROS graph is alive, but /joint_states was not discovered.", evidence
-        return "PASS", "ROS graph is alive and /joint_states is present.", evidence
+        if not has_joint:
+            return "WARN", f"ROS graph is alive, but the joint-state signal {joint_topic!r} was not discovered.", evidence
+        return "PASS", f"ROS graph is alive and the joint-state signal {joint_topic!r} is present.", evidence
 
     def _test_diagnostics_health(self) -> tuple[str, str, list[dict[str, Any]]]:
         d = self.node.get_diagnostics(include_ok=True)
@@ -1158,8 +1314,9 @@ class TestRunner:
         return "PASS", f"BatteryState healthy: {pct:.0%} ({voltage:.1f} V).", evidence
 
     def _test_joint_states_health(self) -> tuple[str, str, list[dict[str, Any]]]:
-        s = self.node.sample_topic("/joint_states", duration_s=2.5, rate_hz=10.0)
-        evidence = [asdict(Evidence("/joint_states", "sample", s, now_iso()))]
+        topic = self._capability_topic("joint_states", "/joint_states")
+        s = self.node.sample_topic(topic, duration_s=2.5, rate_hz=10.0)
+        evidence = [asdict(Evidence(topic, "sample", s, now_iso()))]
         if not s.get("ok"):
             return "FAIL", s.get("error", "joint state sampling failed"), evidence
         if s["samples"] < 3:
@@ -1167,11 +1324,13 @@ class TestRunner:
         if s["effective_rate_hz"] < 2.0:
             return "WARN", f"Joint-state effective sample rate is low ({s['effective_rate_hz']} Hz).", evidence
 
-        # Look for non-finite or missing position data in latest sample.
-        last = s.get("last", {})
-        joints = last.get("_joints", {}) if isinstance(last, dict) else {}
+        # Look for non-finite or missing position data in the latest sample.
+        # normalize_joint_sample handles both sensor_msgs/JointState and the
+        # aimdk_msgs/JointStateArray shape used by QYRO.
+        last = s.get("last", {}) if isinstance(s.get("last"), dict) else {}
+        joints = normalize_joint_sample(s.get("type", ""), last)
         if not joints:
-            return "WARN", "JointState was received but no named joints were found.", evidence
+            return "WARN", "Joint state was received but no named joints were found.", evidence
         missing = [name for name, val in joints.items() if val.get("position") is None]
         if missing:
             return "WARN", f"{len(missing)} joints have no position value.", evidence
@@ -1339,34 +1498,42 @@ class TestRunner:
             return "SKIP", f"No usable velocity-command topic ({err}); skipped.", evidence
 
         last = s.get("last", {}) if isinstance(s.get("last"), dict) else {}
-        linear = last.get("linear") or {}
-        angular = last.get("angular") or {}
+        # normalize_twist_sample folds both Twist and QYRO's flat McLocomotionVelocity
+        # onto the same linear/angular axis shape.
+        type_name = s.get("type", "")
+        vel = normalize_twist_sample(type_name, last)
+        linear = vel.get("linear") or {}
+        angular = vel.get("angular") or {}
         if not linear and not angular:
             if declared:
-                return "FAIL", "Velocity-command topic returned no Twist fields (message-type mismatch?).", evidence
-            return "SKIP", "Sampled topic does not carry Twist fields; skipped.", evidence
+                return "FAIL", "Velocity-command topic returned no Twist-compatible fields (message-type mismatch?).", evidence
+            return "SKIP", "Sampled topic does not carry Twist-compatible fields; skipped.", evidence
 
         nonfinite = []
-        for k in ("x", "y", "z"):
-            if _finite(linear.get(k)) is None:
-                nonfinite.append(f"linear.{k}")
-            if _finite(angular.get(k)) is None:
-                nonfinite.append(f"angular.{k}")
+        for axis, values in (("linear", linear), ("angular", angular)):
+            for k, v in values.items():
+                if _finite(v) is None:
+                    nonfinite.append(f"{axis}.{k}")
         if nonfinite:
             return "FAIL", "Velocity command has non-finite fields: " + ", ".join(nonfinite) + ".", evidence
 
         stats = s.get("statistics") or {}
+        if type_name in _TWIST_TYPES:
+            def _peak(path: str) -> float:
+                v = stats.get(path)
+                if not isinstance(v, dict):
+                    return 0.0
+                lo = _finite(v.get("min"))
+                hi = _finite(v.get("max"))
+                return max(abs(lo or 0.0), abs(hi or 0.0))
 
-        def _peak(path: str) -> float:
-            v = stats.get(path)
-            if not isinstance(v, dict):
-                return 0.0
-            lo = _finite(v.get("min"))
-            hi = _finite(v.get("max"))
-            return max(abs(lo or 0.0), abs(hi or 0.0))
-
-        linear_peak = max(_peak(f"linear.{k}") for k in ("x", "y", "z"))
-        angular_peak = max(_peak(f"angular.{k}") for k in ("x", "y", "z"))
+            linear_peak = max(_peak(f"linear.{k}") for k in ("x", "y", "z"))
+            angular_peak = max(_peak(f"angular.{k}") for k in ("x", "y", "z"))
+        else:
+            # Custom command messages are discrete, not streams; bound the latest
+            # command instead of trying to read Twist paths from the raw statistics.
+            linear_peak = max(abs(_finite(linear.get(k)) or 0.0) for k in ("x", "y", "z"))
+            angular_peak = max(abs(_finite(angular.get(k)) or 0.0) for k in ("x", "y", "z"))
 
         problems = []
         if linear_peak > MAX_CMD_VEL_LINEAR:

@@ -173,6 +173,8 @@ from robodiag_core import (
     is_constant_zero,
     is_verify_request,
     load_entry_point_tests,
+    normalize_battery_sample,
+    normalize_joint_sample,
     now_iso,
     sample_activity_summary,
     stats_from_samples,
@@ -523,6 +525,7 @@ class HarnessNode(Node):
 
         self._joint_lock = threading.Lock()
         self._last_joint_state: dict[str, Any] | None = None
+        self._last_joint_type: str | None = None
         self._last_joint_monotonic: float | None = None
 
         # Long-lived subscriptions for ad-hoc topic probing; see _dynamic_subscription().
@@ -565,21 +568,49 @@ class HarnessNode(Node):
         # subscription or be treated as missing battery data.
         if self.rdcd is None or self.rdcd.has("battery"):
             if self.battery_sub is None:
-                candidates = [
-                    name
-                    for name, types in topics.items()
-                    if "sensor_msgs/msg/BatteryState" in types
-                ]
-                if candidates:
-                    # Prefer the conventional name if present.
-                    topic = "/battery_state" if "/battery_state" in candidates else candidates[0]
-                    self.battery_sub = self.create_subscription(
-                        BatteryState, topic, self._on_battery, self.sensor_qos
+                cap = self.rdcd.get("battery") if self.rdcd is not None else None
+                if cap is not None:
+                    # RDCD declares the topic and message type (e.g. QYRO's
+                    # aimdk_msgs/msg/Bms); subscribe with the actual type and pass
+                    # the type name so the callback can normalize the payload.
+                    msg_type, type_name, err = self.resolve_topic_type(cap.topic)
+                    if err is None and msg_type is not None:
+                        self.battery_sub = self.create_subscription(
+                            msg_type, cap.topic,
+                            lambda m, t=type_name: self._on_battery(m, t),
+                            self.sensor_qos,
+                        )
+                else:
+                    candidates = [
+                        name
+                        for name, types in topics.items()
+                        if "sensor_msgs/msg/BatteryState" in types
+                    ]
+                    if candidates:
+                        # Prefer the conventional name if present.
+                        topic = "/battery_state" if "/battery_state" in candidates else candidates[0]
+                        self.battery_sub = self.create_subscription(
+                            BatteryState, topic,
+                            lambda m: self._on_battery(m, "sensor_msgs/msg/BatteryState"),
+                            self.sensor_qos,
+                        )
+        # Joint states: prefer the RDCD-declared topic/type; fall back to the
+        # conventional /joint_states with sensor_msgs/JointState.
+        if self.joint_sub is None:
+            cap = self.rdcd.get("joint_states") if self.rdcd is not None else None
+            if cap is not None:
+                msg_type, type_name, err = self.resolve_topic_type(cap.topic)
+                if err is None and msg_type is not None:
+                    self.joint_sub = self.create_subscription(
+                        msg_type, cap.topic,
+                        lambda m, t=type_name: self._on_joint_state(m, t),
+                        self.sensor_qos,
                     )
-        if self.joint_sub is None and "/joint_states" in topics:
-            if "sensor_msgs/msg/JointState" in topics["/joint_states"]:
+            elif "/joint_states" in topics and "sensor_msgs/msg/JointState" in topics["/joint_states"]:
                 self.joint_sub = self.create_subscription(
-                    JointState, "/joint_states", self._on_joint_state, self.sensor_qos
+                    JointState, "/joint_states",
+                    lambda m: self._on_joint_state(m, "sensor_msgs/msg/JointState"),
+                    self.sensor_qos,
                 )
 
     def _on_diagnostics(self, msg: DiagnosticArray) -> None:
@@ -598,22 +629,25 @@ class HarnessNode(Node):
                     "received_monotonic": now_mono,
                 }
 
-    def _on_battery(self, msg: BatteryState) -> None:
+    def _on_battery(self, msg: Any, type_name: str) -> None:
         with self._battery_lock:
-            pct = float(msg.percentage)
-            voltage = float(msg.voltage)
+            norm = normalize_battery_sample(type_name, to_builtin_message(msg))
             self._last_battery = {
-                "voltage": None if not math.isfinite(voltage) else voltage,
-                "percentage": None if not math.isfinite(pct) or pct < 0 else pct,
-                "power_supply_status": int(msg.power_supply_status),
-                "present": bool(msg.present),
+                "voltage": norm.get("voltage"),
+                "percentage": norm.get("percentage"),
+                "power_supply_status": norm.get("power_supply_status", 0),
+                "present": norm.get("present", False),
+                "temperature": norm.get("temperature"),
+                "current": norm.get("current"),
+                "message_type": type_name,
                 "received_at": now_iso(),
             }
             self._last_battery_monotonic = time.monotonic()
 
-    def _on_joint_state(self, msg: JointState) -> None:
+    def _on_joint_state(self, msg: Any, type_name: str) -> None:
         with self._joint_lock:
             self._last_joint_state = to_builtin_message(msg)
+            self._last_joint_type = type_name
             self._last_joint_monotonic = time.monotonic()
 
     @staticmethod
@@ -978,6 +1012,10 @@ class HarnessNode(Node):
                 "available": True,
                 "age_s": round(age or 0.0, 3),
                 "message": self._last_joint_state,
+                "message_type": self._last_joint_type,
+                "joints": normalize_joint_sample(
+                    self._last_joint_type or "sensor_msgs/msg/JointState", self._last_joint_state
+                ),
             }
 
     # ── Emergency stop fallback ──────────────────────────────────────────────

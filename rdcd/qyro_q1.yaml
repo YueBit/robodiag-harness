@@ -1,0 +1,35 @@
+schema_version: 0.2
+
+robot:
+  id: qyro_q1
+  name: 启元 Q1
+
+capabilities:
+
+  joint_states:
+    topic: /aima/hal/joint/state
+    message_type: aimdk_msgs/msg/JointStateArray
+    required_for_motion: true
+    expected_rate_hz: 500
+    description: Full-body joint feedback (name/position/velocity/effort + motor temps). Requires low-level motion developer mode.
+
+  battery:
+    topic: /aima/hal/bms/state
+    message_type: aimdk_msgs/msg/Bms
+    required_for_motion: true
+    description: Battery Management System pack state (voltage mV, current mA, SOC %, temperature, status bits).
+
+  imu:
+    topic: /aima/hal/imu/state
+    message_type: sensor_msgs/msg/Imu
+    description: IMU (standard sensor_msgs/Imu). Requires low-level motion developer mode.
+
+  velocity_command:
+    topic: /aima/mc/locomotion/velocity
+    message_type: aimdk_msgs/msg/McLocomotionVelocity
+    description: Locomotion velocity command (forward/lateral/angular).
+
+  touch:
+    topic: /aima/hal/touch/state
+    message_type: aimdk_msgs/msg/TouchState
+    description: Head touch sensor events.

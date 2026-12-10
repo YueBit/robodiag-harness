@@ -903,5 +903,147 @@ class TestJevRetryPolicy(unittest.TestCase):
         self.assertFalse(exc.fatal)
 
 
+class TestInterfaceShapeNormalization(unittest.TestCase):
+    """Offline coverage for the message-type → canonical-shape mapping used by
+    QYRO's aimdk_msgs interfaces (and, unchanged, the standard sensor_msgs)."""
+
+    def test_joint_state_standard_parallel_arrays(self):
+        joints = core.normalize_joint_sample(
+            "sensor_msgs/msg/JointState",
+            {"name": ["a", "b"], "position": [0.1, 0.2], "velocity": [0.0, 0.0], "effort": [1.0, 2.0]},
+        )
+        self.assertEqual(set(joints), {"a", "b"})
+        self.assertEqual(joints["a"]["position"], 0.1)
+        self.assertEqual(joints["b"]["effort"], 2.0)
+
+    def test_joint_state_array_qyro(self):
+        joints = core.normalize_joint_sample(
+            "aimdk_msgs/msg/JointStateArray",
+            {"joints": [
+                {"name": "left_knee_joint", "position": 0.5, "velocity": 0.0, "effort": 1.5,
+                 "coil_temp": 40, "motor_temp": 41, "motor_vol": 24},
+                {"name": "right_knee_joint", "position": 0.6, "velocity": 0.0, "effort": 1.6,
+                 "coil_temp": 42, "motor_temp": 43, "motor_vol": 24},
+            ]},
+        )
+        self.assertEqual(set(joints), {"left_knee_joint", "right_knee_joint"})
+        self.assertEqual(joints["left_knee_joint"]["coil_temp"], 40)
+        self.assertEqual(joints["right_knee_joint"]["position"], 0.6)
+
+    def test_battery_state_standard(self):
+        b = core.normalize_battery_sample(
+            "sensor_msgs/msg/BatteryState",
+            {"percentage": 0.8, "voltage": 15.6, "present": True, "power_supply_status": 2},
+        )
+        self.assertEqual(b["percentage"], 0.8)
+        self.assertEqual(b["voltage"], 15.6)
+        self.assertEqual(b["power_supply_status"], 2)
+
+    def test_bms_units_and_status_bits(self):
+        # 35640 mV, 1500 mA charging, 83%, bit0 (charging) set.
+        b = core.normalize_battery_sample(
+            "aimdk_msgs/msg/Bms",
+            {"voltage": 35640, "current": 1500, "remaining_capacity_percentage": 83,
+             "temperature": 33.5, "status": 1},
+        )
+        self.assertEqual(b["voltage"], 35.64)
+        self.assertEqual(b["current"], 1.5)
+        self.assertEqual(b["percentage"], 0.83)
+        self.assertEqual(b["power_supply_status"], 1)  # charging
+        self.assertEqual(b["temperature"], 33.5)
+
+    def test_bms_discharging_status_bit(self):
+        b = core.normalize_battery_sample(
+            "aimdk_msgs/msg/Bms",
+            {"voltage": 30000, "current": -500, "remaining_capacity_percentage": 40, "status": 4},
+        )
+        self.assertEqual(b["power_supply_status"], 2)  # discharging
+
+    def test_twist_standard(self):
+        t = core.normalize_twist_sample(
+            "geometry_msgs/msg/Twist",
+            {"linear": {"x": 0.1, "y": 0.0, "z": 0.0}, "angular": {"x": 0.0, "y": 0.0, "z": 0.2}},
+        )
+        self.assertEqual(t["linear"]["x"], 0.1)
+        self.assertEqual(t["angular"]["z"], 0.2)
+
+    def test_mc_velocity_folds_onto_twist_axes(self):
+        t = core.normalize_twist_sample(
+            "aimdk_msgs/msg/McLocomotionVelocity",
+            {"forward_velocity": 0.5, "lateral_velocity": 0.1, "angular_velocity": 0.3},
+        )
+        self.assertEqual(t["linear"]["x"], 0.5)
+        self.assertEqual(t["linear"]["y"], 0.1)
+        self.assertEqual(t["angular"]["z"], 0.3)
+        self.assertNotIn("z", t["linear"])  # missing axes are omitted, not zero
+
+    def test_unknown_type_falls_back_to_raw_twist_shape(self):
+        t = core.normalize_twist_sample("", {"linear": {"x": 1.0}, "angular": {"z": 2.0}})
+        self.assertEqual(t["linear"]["x"], 1.0)
+        self.assertEqual(t["angular"]["z"], 2.0)
+
+
+class TestQyroTypeAwareTests(unittest.TestCase):
+    """Exercise the health tests against QYRO-shaped sample payloads."""
+
+    def _run(self, test_id, node):
+        from robodiag_rdcd import load_rdcd
+        rdcd = load_rdcd(str(Path(__file__).resolve().parent / "rdcd" / "qyro_q1.yaml"))
+        # NOTE: runner.run() must stay inside the tempdir block — HistoryStore
+        # opens SQLite lazily, so running after the block would hit a deleted path.
+        with tempfile.TemporaryDirectory() as d:
+            runner = core.TestRunner(node, core.HistoryStore(Path(d) / "h.db"), rdcd=rdcd)
+            return runner.run(test_id)
+
+    def test_joint_states_health_parses_joint_state_array(self):
+        node = mock.Mock()
+        node.sample_topic.return_value = {
+            "ok": True, "type": "aimdk_msgs/msg/JointStateArray",
+            "samples": 10, "effective_rate_hz": 500.0,
+            "last": {"joints": [{"name": "left_knee_joint", "position": 0.5, "velocity": 0.0, "effort": 1.0}]},
+        }
+        res = self._run("joint_states_health", node)
+        self.assertEqual(res["result"], "PASS")
+
+    def test_battery_health_reads_bms_normalized_state(self):
+        node = mock.Mock()
+        node.battery_state.return_value = {
+            "available": True, "age_s": 0.5, "percentage": 0.83, "voltage": 35.64,
+            "present": True, "power_supply_status": 2,
+        }
+        res = self._run("battery_health", node)
+        self.assertEqual(res["result"], "PASS")
+
+    def test_velocity_command_health_reads_mc_velocity(self):
+        node = mock.Mock()
+        node.sample_topic.return_value = {
+            "ok": True, "type": "aimdk_msgs/msg/McLocomotionVelocity",
+            "samples": 20, "effective_rate_hz": 20.0, "statistics": {},
+            "last": {"forward_velocity": 0.5, "lateral_velocity": 0.0, "angular_velocity": 0.3},
+        }
+        res = self._run("velocity_command_health", node)
+        self.assertEqual(res["result"], "PASS")
+
+    def test_velocity_command_health_flags_out_of_bounds_mc_velocity(self):
+        node = mock.Mock()
+        node.sample_topic.return_value = {
+            "ok": True, "type": "aimdk_msgs/msg/McLocomotionVelocity",
+            "samples": 20, "effective_rate_hz": 20.0, "statistics": {},
+            "last": {"forward_velocity": 10.0, "lateral_velocity": 0.0, "angular_velocity": 0.0},
+        }
+        res = self._run("velocity_command_health", node)
+        self.assertEqual(res["result"], "WARN")
+
+    def test_graph_health_uses_rdcd_joint_topic(self):
+        node = mock.Mock()
+        node.inspect_graph.return_value = {
+            "summary": {"nodes": 12, "topics": 1, "services": 0},
+            "topics": [{"name": "/aima/hal/joint/state", "types": ["aimdk_msgs/msg/JointStateArray"]}],
+        }
+        res = self._run("graph_health", node)
+        self.assertEqual(res["result"], "PASS")
+        self.assertIn("/aima/hal/joint/state", res["summary"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
