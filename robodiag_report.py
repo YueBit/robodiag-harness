@@ -197,6 +197,18 @@ def _embedded_font() -> str:
     return ""
 
 
+def _embedded_logo() -> str:
+    """Return a base64 data-URI for the bundled Robodiag mark, or '' when missing."""
+    try:
+        mark = Path(__file__).with_name("robodiag-mark.png")
+        if mark.exists():
+            payload = base64.b64encode(mark.read_bytes()).decode("ascii")
+            return f"data:image/png;base64,{payload}"
+    except OSError:
+        pass
+    return ""
+
+
 # Robodiag Studio visual language: purple primary #9B6FB0, Comfortaa headings,
 # slate-50 canvas with white rounded cards. Kept as a plain string so it does not
 # collide with f-string braces.
@@ -205,8 +217,10 @@ _REPORT_CSS = """
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,'Segoe UI',Roboto,system-ui,sans-serif;line-height:1.6;font-size:14px}
 .wrap{max-width:960px;margin:0 auto;padding:2rem 1rem 4rem}
+.brand{display:flex;align-items:center;gap:.9rem;margin-bottom:1.4rem}
+.logo{height:38px;flex-shrink:0}
 h1{font-family:'Comfortaa',sans-serif;font-weight:700;color:var(--purple);font-size:1.7rem;margin:0}
-.subtitle{color:var(--muted);font-size:.85rem;margin:0 0 1.25rem}
+.subtitle{color:var(--muted);font-size:.85rem;margin:.1rem 0 0}
 h2{font-family:'Comfortaa',sans-serif;font-weight:700;color:var(--purple-dark);font-size:1.05rem;margin:1.5rem 0 .5rem}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1rem 1.25rem;margin-bottom:1rem;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .overall{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
@@ -286,8 +300,10 @@ def render_html(data: dict[str, Any]) -> str:
 <title>Robodiag diagnostic report</title>
 <style>{_embedded_font()}{_REPORT_CSS}</style></head><body>
 <div class="wrap">
-<h1>Robodiag</h1>
-<div class="subtitle">Diagnostic report · {esc(data['generated_at'])}</div>
+<div class="brand">
+<img class="logo" src="{_embedded_logo()}" alt="Robodiag" />
+<div><h1>Robodiag</h1><div class="subtitle">Diagnostic report · {esc(data['generated_at'])}</div></div>
+</div>
 <div class="card overall"><div class="overall-label">Overall</div><div class="overall-value">{badge(data['overall'])}</div><div class="counts">{counts}</div></div>
 {meta and f'<div class="card">{meta}</div>'}
 {conclusion}
