@@ -181,10 +181,15 @@ def render_markdown(data: dict[str, Any]) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+def _asset_path(*parts: str) -> Path:
+    """Resolve a bundled asset under the repo's ``assets/`` directory."""
+    return Path(__file__).parent.joinpath("assets", *parts)
+
+
 def _embedded_font() -> str:
     """Return a base64 @font-face for the bundled Comfortaa brand font, or '' when missing."""
     try:
-        font = Path(__file__).with_name("Comfortaa.ttf")
+        font = _asset_path("fonts", "Comfortaa.ttf")
         if font.exists():
             payload = base64.b64encode(font.read_bytes()).decode("ascii")
             return (
@@ -200,7 +205,7 @@ def _embedded_font() -> str:
 def _embedded_logo() -> str:
     """Return a base64 data-URI for the bundled Robodiag mark, or '' when missing."""
     try:
-        mark = Path(__file__).with_name("robodiag-mark.png")
+        mark = _asset_path("brand", "robodiag-mark.png")
         if mark.exists():
             payload = base64.b64encode(mark.read_bytes()).decode("ascii")
             return f"data:image/png;base64,{payload}"
@@ -212,7 +217,7 @@ def _embedded_logo() -> str:
 def _embedded_ximai_font() -> str:
     """Return a base64 @font-face for the bundled XiMaiTi (喜脉体) display face, or ''."""
     try:
-        font = Path(__file__).with_name("ximaiti-regular.woff2")
+        font = _asset_path("fonts", "ximaiti-regular.woff2")
         if font.exists():
             payload = base64.b64encode(font.read_bytes()).decode("ascii")
             return (

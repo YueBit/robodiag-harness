@@ -10,3 +10,4 @@ include robodiag_core.py
 include robodiag_rdcd.py
 recursive-include rdcd *.yaml *.py
 include robodiag
+recursive-include assets *
