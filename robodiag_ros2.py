@@ -2424,6 +2424,7 @@ _HELP_COMMANDS: list[tuple[str, str]] = [
     ("/diagnostics", "Standard /diagnostics status"),
     ("/control", "ros2_control status"),
     ("/check", "Composite read-only health check"),
+    ("/healthcheck", "Run every diagnostic test and show a summary"),
     ("/topic <topic>", "Snapshot one message from a topic"),
     ("/sample <topic> [sec] [Hz]", "Sample a topic over time and compute statistics"),
     ("/tests", "Test catalog"),
@@ -2476,6 +2477,7 @@ REPL_COMMANDS: list[tuple[str, str]] = [
     ("/diagnostics", "Standard /diagnostics status"),
     ("/control", "ros2_control status"),
     ("/check", "Composite read-only health check"),
+    ("/healthcheck", "Run all diagnostic tests (summary)"),
     ("/version", "Show version, source file and git commit in use"),
     ("/topic", "Snapshot one message from a topic"),
     ("/sample", "Sample a topic over a time window"),
@@ -2995,6 +2997,42 @@ def repl(
                 print_test(result)
                 print_trend_alerts(history_store, "system_health")
                 _note_repl_activity(repl_activity, f"/check → system_health {result.get('result')}: {result.get('summary', '')}")
+                continue
+            if line == "/healthcheck":
+                with console.status("[bold #00E5FF]Running all health checks…[/bold #00E5FF]"):
+                    results = [
+                        runner.run(test_id)
+                        for test_id in TEST_CATALOG
+                        if test_id != "system_health"  # composite re-runs its sub-tests
+                    ]
+                _sev = {"PASS": 0, "NOT_SUPPORTED": 0, "SKIP": 1, "WARN": 2, "FAIL": 3}
+                _col = {"PASS": "green", "WARN": "yellow", "FAIL": "red", "SKIP": "cyan", "NOT_SUPPORTED": "dim"}
+                table = Table(title="Health Check — all tests", border_style="#00E5FF")
+                table.add_column("Test")
+                table.add_column("Result")
+                table.add_column("Summary", overflow="fold")
+                for r in results:
+                    res = r.get("result", "?")
+                    color = _col.get(res, "white")
+                    table.add_row(r.get("test_id", "?"), f"[{color}]{res}[/{color}]", r.get("summary", ""))
+                console.print(table)
+                applicable = [r for r in results if r.get("result") != "NOT_SUPPORTED"]
+                if applicable:
+                    worst = max(applicable, key=lambda r: _sev.get(r.get("result"), 3))["result"]
+                    overall = "FAIL" if worst == "FAIL" else (
+                        "WARN" if any(x["result"] == "WARN" for x in applicable) else "PASS"
+                    )
+                    fails = sum(1 for x in applicable if x["result"] == "FAIL")
+                    warns = sum(1 for x in applicable if x["result"] == "WARN")
+                    oc = _col.get(overall, "white")
+                    console.print(
+                        f"[bold]Overall[/bold]: [{oc}]{overall}[/{oc}] · "
+                        f"{len(applicable)} applicable · {fails} FAIL · {warns} WARN"
+                    )
+                else:
+                    overall = "PASS"
+                    console.print("[dim]No applicable tests for this robot (all N/A).[/dim]")
+                _note_repl_activity(repl_activity, f"/healthcheck → {len(results)} tests; overall {overall}")
                 continue
             if line == "/tests":
                 t = Table(title="Diagnostic Test Catalog", border_style="#00E5FF")
