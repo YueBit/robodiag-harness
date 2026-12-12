@@ -212,6 +212,7 @@ Capabilities the RDCD doesn't declare are simply "not supported" for that robot.
 /diagnostics                   Standard /diagnostics status
 /control                       ros2_control status
 /check                         Composite read-only health check
+/healthcheck                   Run every diagnostic test and print a summary
 /topic <topic>                 Snapshot one message from a topic
 /sample <topic> [sec] [Hz]     Sample a topic over time
 /tests                         Test catalog
@@ -291,6 +292,8 @@ N/A
 Internally that's `NOT_SUPPORTED`. It never drags down overall health. Mini Pupper 2 doesn't declare battery or `ros2_control`, so those checks simply don't count against it.
 
 `velocity_command_health` is special: it passes when the velocity-command topic is silent (robot at rest), and warns when commands exceed the platform limits (`MAX_CMD_VEL_LINEAR` / `MAX_CMD_VEL_ANGULAR` in `robodiag_core.py`). `declared_capability_check` is a meta-test that cross-checks the active RDCD against the live graph, so a declared-but-missing topic (e.g. an unplugged IMU) is reported as a real finding.
+
+`/healthcheck` runs every test in the catalog except the `system_health` composite (which re-runs its sub-tests), prints one table, and reports an overall verdict. `N/A` (not declared for this robot) never counts against the verdict, and `SKIP` (not enough evidence yet) does not degrade it either — only `WARN` and `FAIL` do.
 
 But a declared capability that *should* exist and is missing at runtime is different — that's a real finding.
 
