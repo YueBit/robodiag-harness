@@ -495,9 +495,19 @@ Put `ROBODIAG_*` thresholds in `~/.robodiag/profiles/<name>.env` (same `KEY=VALU
 
 `rdcd/qyro_q1.yaml` describes the QYRO Q1 humanoid, which publishes the `aimdk_msgs`
 message family rather than the standard `sensor_msgs` topics the tests used to assume.
-The health tests now normalize non-standard message shapes by declared type, so — with
+The health tests normalize non-standard message shapes by declared type, so — with
 the RDCD loaded — `joint_states_health`, `battery_health`, `velocity_command_health` and
-`graph_health` read the QYRO interfaces directly (no bridge node required):
+`graph_health` read the QYRO interfaces directly (no bridge node required).
+
+Two RDCDs are shipped because the documented interfaces and a real unit do not fully
+agree:
+
+| RDCD | Use it when |
+|---|---|
+| `qyro_q1` | Following the SDK documentation / interfaces page |
+| `qyro_q1_live` | Running against a robot whose topics differ from the docs (see below) |
+
+Documented interfaces (`qyro_q1`):
 
 | Capability | QYRO interface |
 |---|---|
@@ -506,6 +516,20 @@ the RDCD loaded — `joint_states_health`, `battery_health`, `velocity_command_h
 | imu | `/aima/hal/imu/state` — `sensor_msgs/msg/Imu` |
 | velocity_command | `/aima/mc/locomotion/velocity` — `aimdk_msgs/msg/McLocomotionVelocity` |
 | touch | `/aima/hal/touch/state` — `aimdk_msgs/msg/TouchState` |
+
+Observed on a workshop unit in **standard mode** (`qyro_q1_live`):
+
+- **IMU is at `/aima/hal/imu/imu_head`** (not `/aima/hal/imu/state`), and it had **no
+  publisher** until low-level motion mode was considered — `imu_health` correctly
+  reports FAIL for a declared-but-silent stream.
+- **No `/aima/hal/joint/state`** is published; `/aima/hal/motor/state` only carries
+  `motor_enable`, and `/aima/hal/servo/state` only the head servo angle. `qyro_q1_live`
+  therefore does not declare `joint_states`, so `joint_states_health` shows N/A instead
+  of a false FAIL.
+- Battery publishes at **1 Hz** with `TRANSIENT_LOCAL` durability; `battery_health`
+  waits a few seconds for the first sample.
+
+Always confirm against the live graph with `ros2 topic list -t` before trusting an RDCD.
 
 Prerequisites:
 
@@ -517,6 +541,11 @@ the launcher at that workspace so the message types can be imported:
 `ROBODIAG_WS=<sdk-install> ./robodiag --rdcd qyro_q1`.
 3. Match `ROS_DOMAIN_ID` with the robot and apply the SDK's FastDDS profile + kernel
 UDP buffer tuning on the host, otherwise the 500 Hz joint stream drops frames.
+4. When running the harness **on the robot** (recommended when DDS is bound to the
+robot's internal interface), also export the `aimdk_msgs` Python package and native
+libraries, e.g.
+`PYTHONPATH=/robot/software/audio_manager/local/lib/python3.10/dist-packages` and
+`LD_LIBRARY_PATH=/robot/software/audio_manager/lib`.
 
 Note: the software E-stop still publishes `geometry_msgs/Twist` to `/cmd_vel`, which
 QYRO does not consume. Treat it as **not effective on QYRO** until a `SetMcAction`

@@ -523,5 +523,36 @@ class TestQyroQ1RdcdFile(unittest.TestCase):
         )
 
 
+class TestQyroQ1LiveRdcdFile(unittest.TestCase):
+    """rdcd/qyro_q1_live.yaml matches the topics a real Q1 unit publishes."""
+
+    LIVE_TOPICS = {
+        "/aima/hal/bms/state": ["aimdk_msgs/msg/Bms"],
+        "/aima/hal/imu/imu_head": ["sensor_msgs/msg/Imu"],
+        "/aima/mc/locomotion/velocity": ["aimdk_msgs/msg/McLocomotionVelocity"],
+        "/aima/hal/touch/state": ["aimdk_msgs/msg/TouchState"],
+    }
+
+    def _load(self) -> rdcd.Rdcd:
+        path = Path(__file__).resolve().parent / "rdcd" / "qyro_q1_live.yaml"
+        return rdcd.load_rdcd(path)
+
+    def test_declares_no_joint_states_and_uses_imu_head(self):
+        r = self._load()
+        self.assertEqual(r.robot_id, "qyro_q1_live")
+        self.assertNotIn("joint_states", r.declared())
+        self.assertEqual(r.get("imu").topic, "/aima/hal/imu/imu_head")
+        self.assertEqual(r.required_for_motion(), ["battery"])
+
+    def test_all_declared_capabilities_available_on_live_unit(self):
+        r = self._load()
+        for name in r.declared():
+            self.assertEqual(
+                rdcd.capability_status(r, name, self.LIVE_TOPICS),
+                rdcd.AVAILABLE,
+                name,
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
