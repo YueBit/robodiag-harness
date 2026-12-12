@@ -149,6 +149,7 @@ from robodiag_config import (
     env_float,
     list_profiles,
     load_env,
+    normalize_proxy_env,
 )
 from robodiag_report import analyze_trend, build_report_data, format_trend, latest_per_test, write_report
 from robodiag_core import (
@@ -669,6 +670,9 @@ class HarnessNode(Node):
                 self.rosout_sub = None
 
     def _on_rosout(self, msg: Log) -> None:
+        # rcl_interfaces/msg/Log stores the text in ``msg``; there is no
+        # ``message`` field. Accessing it raised AttributeError inside the
+        # executor callback and killed the whole rclpy spin thread.
         with self._timeline_lock:
             self._timeline.append({
                 "stamp": now_iso(),
@@ -676,7 +680,7 @@ class HarnessNode(Node):
                 "level": int(msg.level),
                 "level_name": self.rosout_level_name(int(msg.level)),
                 "name": str(msg.name),
-                "message": (msg.message or "")[:200],
+                "message": str(getattr(msg, "msg", "") or "")[:200],
                 "file": str(msg.file),
                 "line": int(msg.line),
             })
@@ -3383,7 +3387,16 @@ def build_llm_client(
     if not _OPENAI_AVAILABLE:
         console.print("[yellow]API key detected, but the 'openai' Python package is missing. Run: pip install openai[/yellow]")
         return None, model
-    client = _LazyOpenAI(api_key=api_key, base_url=_normalize_llm_base_url(base_url))
+    client = _LazyOpenAI(
+        api_key=api_key,
+        base_url=_normalize_llm_base_url(base_url),
+        # httpx2 2.14 (pulled in by openai 3.x) calls brotli's ``process()``
+        # with an ``output_buffer_limit`` kwarg that the system brotli 1.0.9
+        # shipped by Ubuntu does not accept, so a br-encoded response fails
+        # with "process() takes no keyword arguments". Advertising only
+        # gzip/deflate sidesteps that decoder bug.
+        default_headers={"Accept-Encoding": "gzip, deflate"},
+    )
     client.warm_up()
     return client, model
 
@@ -3436,6 +3449,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jev-api-key", default="", help="Jev API key; overrides JEV_API_KEY/TYPESAFE_API_KEY (visible in `ps`/shell history)")
     parser.add_argument("--jev-api-key-file", default="", help="read the Jev API key from a file (safer than --jev-api-key)")
     args, ros_unknown = parser.parse_known_args(argv)
+
+    # Some desktop proxy setups export ALL_PROXY=socks://... which httpx (the
+    # OpenAI SDK transport) rejects before any request is sent. Normalise it
+    # once here so both the LLM and Jev clients can use the environment.
+    for name, old, new in normalize_proxy_env():
+        console.print(
+            f"[dim]Normalised {name}={old!r} to {new!r} (httpx does not accept the 'socks' scheme).[/dim]"
+        )
 
     try:
         rdcd = resolve_rdcd(args.rdcd)

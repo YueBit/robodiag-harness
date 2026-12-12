@@ -7,6 +7,7 @@ Precedence everywhere: CLI flag > environment variable > ~/.robodiag.env > built
 from __future__ import annotations
 
 import os
+from collections.abc import MutableMapping
 from pathlib import Path
 
 
@@ -38,6 +39,39 @@ def env_float(name: str, default: float) -> float:
         return float(os.environ.get(name, default))
     except (TypeError, ValueError):
         return default
+
+
+def normalize_proxy_env(
+    environ: MutableMapping[str, str] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Rewrite legacy ``socks://`` proxy values to ``socks5://``.
+
+    GLib/GNOME exports ``ALL_PROXY=socks://host:port/`` when its manual proxy
+    mode has a SOCKS host configured. httpx/httpx2 (used by the OpenAI SDK)
+    only accept http/https/socks5/socks5h and raise ``ValueError: Unknown
+    scheme for proxy URL`` while building the client, so every LLM request
+    fails before it is sent. ``socks5`` is the intended scheme, so normalise it
+    once at startup for every proxy variable.
+
+    Returns ``(name, old_value, new_value)`` for each variable that changed.
+    """
+    env = os.environ if environ is None else environ
+    changes: list[tuple[str, str, str]] = []
+    for name in (
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+    ):
+        value = env.get(name, "")
+        scheme, sep, rest = value.partition("://")
+        if sep and scheme.lower() == "socks" and rest:
+            new_value = "socks5://" + rest
+            env[name] = new_value
+            changes.append((name, value, new_value))
+    return changes
 
 
 # Environment-variable aliases, in priority order (first non-empty value wins).

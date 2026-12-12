@@ -36,6 +36,31 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.env_float("X_F", 1.0), 2.5)
             self.assertEqual(cfg.env_float("X_BAD", 1.0), 1.0)
 
+    def test_normalize_proxy_env_rewrites_glib_socks_scheme(self):
+        env = {
+            "ALL_PROXY": "socks://127.0.0.1:7890/",
+            "all_proxy": "socks://127.0.0.1:7890",
+        }
+        changes = cfg.normalize_proxy_env(env)
+        self.assertEqual(env["ALL_PROXY"], "socks5://127.0.0.1:7890/")
+        self.assertEqual(env["all_proxy"], "socks5://127.0.0.1:7890")
+        self.assertEqual(
+            changes,
+            [
+                ("ALL_PROXY", "socks://127.0.0.1:7890/", "socks5://127.0.0.1:7890/"),
+                ("all_proxy", "socks://127.0.0.1:7890", "socks5://127.0.0.1:7890"),
+            ],
+        )
+
+    def test_normalize_proxy_env_leaves_supported_schemes_alone(self):
+        env = {
+            "ALL_PROXY": "socks5://127.0.0.1:7890",
+            "all_proxy": "http://127.0.0.1:7890",
+        }
+        self.assertEqual(cfg.normalize_proxy_env(env), [])
+        self.assertEqual(env["ALL_PROXY"], "socks5://127.0.0.1:7890")
+        self.assertEqual(env["all_proxy"], "http://127.0.0.1:7890")
+
 
 if __name__ == "__main__":
     unittest.main()
