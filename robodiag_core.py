@@ -1264,6 +1264,8 @@ class TestRunner:
             return "FAIL", "Only the harness node is visible; robot graph appears absent.", evidence
         if not has_joint:
             return "WARN", f"ROS graph is alive, but the joint-state signal {joint_topic!r} was not discovered.", evidence
+        if joint_topic is None:
+            return "PASS", "ROS graph is alive (no joint-state capability declared for this robot).", evidence
         return "PASS", f"ROS graph is alive and the joint-state signal {joint_topic!r} is present.", evidence
 
     def _test_diagnostics_health(self) -> tuple[str, str, list[dict[str, Any]]]:
@@ -1286,6 +1288,16 @@ class TestRunner:
 
     def _test_battery_health(self) -> tuple[str, str, list[dict[str, Any]]]:
         b = self.node.battery_state()
+        if not b.get("available"):
+            # The battery subscription is established lazily on first access, and a
+            # slow BMS (e.g. QYRO publishes at 1 Hz) may not have delivered a sample
+            # yet. Poll briefly instead of immediately reporting "no data".
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                time.sleep(0.25)
+                b = self.node.battery_state()
+                if b.get("available"):
+                    break
         evidence = [asdict(Evidence("battery_state", "state", b, now_iso()))]
         if not b.get("available"):
             return "SKIP", "No BatteryState message has been received.", evidence
