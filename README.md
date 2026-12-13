@@ -8,7 +8,16 @@
 
 **Official website:** <https://robodiag.cn>
 
-![RoboDiag Harness terminal](assets/robodiag.jpg)
+<table>
+  <tr>
+    <td><img src="assets/robodiag.jpg" alt="Mini Pupper 2" width="420"></td>
+    <td><img src="assets/qyro_q1.jpg" alt="QYRO Q1" width="420"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Mini Pupper 2</sub></td>
+    <td align="center"><sub>QYRO Q1</sub></td>
+  </tr>
+</table>
 
 Your robot is connected. But is it *healthy*?
 
