@@ -24,6 +24,13 @@ Robot → Evidence → Tests → Diagnosis
 
 AI can help you decide what to look at and explain what the evidence means. But the measured data and the deterministic code stay the source of truth.
 
+## What's new in 0.4
+
+* `/healthcheck` runs every test and prints one summary table with an overall verdict.
+* Non-standard robot interfaces (QYRO Q1's `aimdk_msgs`) normalize by RDCD message type — no bridge node. Ships `qyro_q1` + `qyro_q1_live` RDCDs.
+* HTML reports match the Robodiag brand (喜脉体 title, Comfortaa, logo); `SKIP` no longer pulls Overall below `PASS`.
+* Fixes: battery waits for slow BMS, `/rosout` field, proxy scheme normalisation.
+
 ## What's new in 0.3
 
 * `/report` exports Markdown/HTML reports; `/trend` flags degrading tests; `/bag` checks rosbag2 offline.
