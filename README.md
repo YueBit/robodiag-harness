@@ -227,7 +227,7 @@ over ROS; it cannot replace a physical emergency stop.
 
 ## Documentation and contributing
 
-[Reference guide](docs/reference.md) · [Health tests](docs/reference.md#deterministic-health-tests) · [Thresholds](docs/reference.md#health-thresholds) · [Architecture](docs/reference.md#how-it-works) · [Testing](docs/reference.md#testing) · [Releases](https://github.com/YueBit/robodiag-harness/releases)
+[Reference guide](docs/reference.md) · [Health tests](docs/reference.md#deterministic-health-tests) · [Thresholds](docs/reference.md#health-thresholds) · [Architecture](docs/reference.md#how-it-works) · [Testing](docs/reference.md#testing) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/YueBit/robodiag-harness/releases)
 
 New robot configurations, reproducible failures, and diagnostic tests are
 welcome. When [reporting an issue](https://github.com/YueBit/robodiag-harness/issues),

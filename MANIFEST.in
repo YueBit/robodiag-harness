@@ -1,6 +1,7 @@
 include LICENSE
 include NOTICE
 include README.md
+include CHANGELOG.md
 include robodiag
 recursive-include src *.py *.yaml *.ttf *.woff2 *.png
 recursive-include tests *.py
