@@ -450,20 +450,21 @@ class _TopicCollector:
         self._min_interval = 0.0
         self._last_kept = 0.0
         self._sink: list[dict[str, Any]] = []
+        self.received = 0
+        self.times: list[float] = []
         self._first: dict[str, Any] | None = None
         self._first_at: str | None = None
         self._error: str | None = None
         self.first_event = threading.Event()
-        self.done_event = threading.Event()
 
     def on_message(self, msg: Any) -> None:
         with self._lock:
             if not self._collecting:
                 return
             now = time.monotonic()
-            if now - self._start > self._duration:
-                self.done_event.set()
+            if now - self._start >= self._duration:
                 return
+            self.received += 1
             if now - self._last_kept < self._min_interval:
                 return
             self._last_kept = now
@@ -472,7 +473,6 @@ class _TopicCollector:
             except Exception as exc:  # noqa: BLE001
                 self._error = f"message conversion failed: {type(exc).__name__}: {exc}"
                 self.first_event.set()
-                self.done_event.set()
                 return
             if self._first is None:
                 self._first = data
@@ -480,21 +480,23 @@ class _TopicCollector:
                 self.first_event.set()
             if self._sample:
                 self._sink.append(data)
+                self.times.append(now)
 
-    def start(self, duration_s: float, rate_hz: float, sample: bool) -> None:
+    def start(self, duration_s: float, rate_hz: float, sample: bool, start: float | None = None) -> None:
         with self._lock:
             self._collecting = True
             self._sample = sample
-            self._start = time.monotonic()
+            self._start = time.monotonic() if start is None else start
             self._duration = duration_s
             self._min_interval = 0.0 if rate_hz <= 0 else 1.0 / rate_hz
-            self._last_kept = 0.0
+            self._last_kept = -math.inf
+            self.received = 0
+            self.times = []
             self._sink = []
             self._first = None
             self._first_at = None
             self._error = None
             self.first_event.clear()
-            self.done_event.clear()
 
     def finish(self) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str | None, str | None]:
         with self._lock:
@@ -889,43 +891,48 @@ class HarnessNode(Node):
         duration_s: float = 5.0,
         rate_hz: float = 5.0,
     ) -> dict[str, Any]:
+        return self.sample_topics((topic,), duration_s, rate_hz)[0][0]
+
+    def sample_topics(
+        self, topics: tuple[str, ...], duration_s: float, rate_hz: float,
+    ) -> list[tuple[dict[str, Any], list[tuple[float, dict[str, Any]]]]]:
+        """Arm all subscriptions before waiting; keep timed frames out of persisted summaries."""
         duration_s = max(0.5, min(float(duration_s), 30.0))
         rate_hz = max(0.2, min(float(rate_hz), 50.0))
-        collector, type_name, err = self._dynamic_subscription(topic)
-        if err:
-            return {"ok": False, "error": err, "topic": topic}
-        assert collector is not None and type_name is not None
-
-        collector.start(duration_s, rate_hz=rate_hz, sample=True)
+        subscriptions = {topic: self._dynamic_subscription(topic) for topic in topics}
+        active = {t: c for t, (c, _, err) in subscriptions.items() if c is not None and not err}
+        start = time.monotonic()
+        finished = {}
         try:
-            # Sampling is based on wall time; the executor receives callbacks in background.
-            collector.done_event.wait(duration_s + 0.15)
+            for collector in active.values():
+                collector.start(duration_s, rate_hz, sample=True, start=start)
+            if active:
+                time.sleep(max(0.0, start + duration_s - time.monotonic()))
         finally:
-            rows, _, _, conv_err = collector.finish()
+            for topic, collector in active.items():
+                finished[topic] = collector.finish()
 
-        if conv_err:
-            return {"ok": False, "topic": topic, "type": type_name, "error": conv_err}
-        if not rows:
-            return {
-                "ok": False,
-                "topic": topic,
-                "type": type_name,
-                "error": f"no samples received during {duration_s:.1f}s",
+        results = []
+        for topic in topics:
+            collector, type_name, err = subscriptions[topic]
+            if err or collector is None:
+                results.append(({"ok": False, "error": err, "topic": topic}, []))
+                continue
+            rows, _, _, conv_err = finished[topic]
+            summary = {
+                "topic": topic, "type": type_name, "duration_s": duration_s,
+                "received": collector.received,
+                "received_rate_hz": round(collector.received / duration_s, 3),
+                "requested_rate_hz": rate_hz, "samples": len(rows),
+                "effective_rate_hz": round(len(rows) / duration_s, 3),
             }
-
-        stats = stats_from_samples(rows)
-        return {
-            "ok": True,
-            "topic": topic,
-            "type": type_name,
-            "duration_s": duration_s,
-            "requested_rate_hz": rate_hz,
-            "samples": len(rows),
-            "effective_rate_hz": round(len(rows) / duration_s, 3),
-            "statistics": stats,
-            "first": rows[0],
-            "last": rows[-1],
-        }
+            if conv_err or not rows:
+                summary.update(ok=False, error=conv_err or f"no samples received during {duration_s:.1f}s")
+                results.append((summary, []))
+                continue
+            summary.update(ok=True, statistics=stats_from_samples(rows), first=rows[0], last=rows[-1])
+            results.append((summary, list(zip(collector.times, rows))))
+        return results
 
     # ── ros2_control ─────────────────────────────────────────────────────────
     def _wait_future(self, future: Any, timeout_s: float) -> tuple[bool, Any]:
@@ -2006,8 +2013,8 @@ _LANG: dict[str, dict[str, str]] = {
         "joints_no_named": "JointState received but no named joints found.",
         "joint_pos": "{name}: {pos} rad",
         "joint_pos_unavailable": "{name}: position unavailable",
-        "js_rate": "/joint_states: {rate} Hz\nSamples: {n} over {d} s",
-        "js_rate_fail": "/joint_states sampling failed",
+        "js_rate": "{topic}: {rate} Hz\nReceived: {n} over {d} s",
+        "js_rate_fail": "Joint-state sampling failed",
         "history_latest": "Latest {test_id}: {result}",
         "history_run": "Run: {time}",
         "history_summary": "Summary: {summary}",
@@ -2045,8 +2052,8 @@ _LANG: dict[str, dict[str, str]] = {
         "joints_no_named": "已收到 JointState，但未发现具名关节。",
         "joint_pos": "{name}：{pos} rad",
         "joint_pos_unavailable": "{name}：位置不可用",
-        "js_rate": "/joint_states：{rate} Hz\n样本：{n}，{d} 秒",
-        "js_rate_fail": "/joint_states 采样失败",
+        "js_rate": "{topic}：{rate} Hz\n接收：{n}，{d} 秒",
+        "js_rate_fail": "关节状态采样失败",
         "history_latest": "最新 {test_id}：{result}",
         "history_run": "运行时间：{time}",
         "history_summary": "摘要：{summary}",
@@ -2197,8 +2204,9 @@ def _fmt_joint_state_rate(s: dict[str, Any], lang: str = "en") -> str:
     return _t(
         lang,
         "js_rate",
-        rate=f"{s.get('effective_rate_hz', 0):.1f}",
-        n=s.get("samples", 0),
+        topic=s["topic"],
+        rate=f"{s['received_rate_hz']:.1f}",
+        n=s["received"],
         d=f"{s.get('duration_s', 0):.1f}",
     )
 
@@ -2271,8 +2279,10 @@ def handle_query(
         console.print(_fmt_joint_states(node.joint_state_cached(), lang))
     elif tool == "sample_topic":
         if capability == "joint_state_rate":
-            with console.status("[bold #00E5FF]Sampling /joint_states…[/bold #00E5FF]"):
-                s = node.sample_topic("/joint_states", duration_s=2.0, rate_hz=50.0)
+            spec = node.rdcd.get("joint_states") if node.rdcd else None
+            topic = spec.topic if spec else "/joint_states"
+            with console.status(f"[bold #00E5FF]Sampling {topic}…[/bold #00E5FF]"):
+                s = node.sample_topic(topic, duration_s=2.0, rate_hz=50.0)
             console.print(_fmt_joint_state_rate(s, lang))
         else:  # topic_statistics
             topic = resolve_topic(text, node, getattr(gate, "rdcd", None))
@@ -2679,7 +2689,7 @@ def print_sample(s: dict[str, Any], max_rows: int = 30) -> None:
         console.print(f"[red]{s.get('error')}[/red]")
         return
     t = Table(
-        title=f"{s['topic']} · {s['samples']} samples · {s['effective_rate_hz']} Hz",
+        title=f"{s['topic']} · received {s['received_rate_hz']} Hz · {s['samples']} samples @ {s['effective_rate_hz']} Hz",
         border_style="#00E5FF",
     )
     for c in ("Metric", "min", "max", "mean", "std", "range"):

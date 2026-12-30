@@ -126,6 +126,10 @@ class FakeNode:
             "last": {"_joints": {"lf1": {"position": 0.1}}},
         }
 
+    def sample_topics(self, topics, duration_s, rate_hz):
+        samples = [self.sample_topic(t) for t in topics]
+        return [(s, [(i / 10, s["last"]) for i in range(10)] if s["ok"] else []) for s in samples]
+
     def inspect_ros2_control(self):
         return {"available": False, "error": "not available"}
 
