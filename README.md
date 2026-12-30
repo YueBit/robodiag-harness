@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brand/robodiag-mark.png" width="106" alt="">
+  <img src="src/robodiag_assets/brand/robodiag-mark.png" width="106" alt="">
 </p>
 
 # RoboDiag
@@ -8,14 +8,15 @@
 
 RoboDiag is a terminal tool for ROS 2. Run repeatable health checks, compare
 sensor readings, and share a report with the measurements behind each finding.
-**No AI model or API key required.**
+**AI-assisted diagnostics** let you ask follow-up questions, gather additional
+measurements, and explore what might explain a warning.
 
 [![Tests](https://github.com/YueBit/robodiag-harness/actions/workflows/test.yml/badge.svg)](https://github.com/YueBit/robodiag-harness/actions/workflows/test.yml)
 [![PyPI](https://img.shields.io/pypi/v/robodiag-harness)](https://pypi.org/project/robodiag-harness/)
 ![ROS 2 Humble](https://img.shields.io/badge/ROS_2-Humble-22314E)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
 
-[Quick start](#quick-start) · [Supported robots](#supported-robots) · [Reference](docs/reference.md) · [Website](https://robodiag.cn) · [简体中文](README.zh-CN.md)
+[Quick start](#quick-start) · [Supported robots](#supported-robots) · [AI-assisted diagnostics](#ai-assisted-diagnostics) · [Reference](docs/reference.md) · [Website](https://robodiag.cn)
 
 An IMU topic appears in `ros2 topic list`. Is it actually sending data?
 Here's what a check might look like on a Q1 configured to expect that IMU:
@@ -58,7 +59,8 @@ and prints a summary. `/report html` saves the latest result for each test in
 this session under `~/.robodiag/reports/` and prints the path.
 
 **No live robot?** [Check a recorded bag](#offline-analysis) without ROS 2.
-**No robot topics?** Check `ROS_DOMAIN_ID` and DDS discovery before interpreting failures.
+**No robot topics?** In 0.5.0, run `/doctor` to inspect the ROS environment,
+discovery, message packages, RDCD compatibility, and TF clock offsets.
 
 <details>
 <summary>Run the current source instead of the PyPI release</summary>
@@ -71,11 +73,25 @@ python3 -m pip install -e .
 bash ./robodiag
 ```
 
-The synchronized motion checks and separate receive-rate measurements described
-below are changes since [v0.4.0](https://github.com/YueBit/robodiag-harness/tree/v0.4.0).
-Use `/version` to check the file and revision in use.
+Run `robodiag --version` or type `/version` at the prompt to check which version
+is running. The batch commands below require 0.5.0 or later.
 
 </details>
+
+## Automated checks
+
+Run once from your shell, without the interactive prompt or AI agent:
+
+```bash
+robodiag --healthcheck
+robodiag --rdcd mini_pupper_2 --device-id lab-01 --healthcheck --json
+robodiag --rdcd qyro_q1 --device-id q1-02 --healthcheck --report html --report-path q1.html
+```
+
+Exit codes: `0` PASS, `1` WARN, `2` execution error, `3` FAIL, `4` INCONCLUSIVE.
+Use a stable `--device-id` when multiple robots of the same model share a ROS
+domain. This separates local history, not ROS network traffic.
+[CLI and history settings](docs/reference.md#cli-options)
 
 ## From a symptom to a report
 
@@ -97,8 +113,10 @@ and `/help` for the [full command list](docs/reference.md#repl-commands).
 - **`WARN` / `FAIL`** — inspect the summary and measurements before diagnosing a cause.
 - **`SKIP`** — there wasn't enough evidence to decide, or a prerequisite was missing.
 - **`NOT_SUPPORTED`** (N/A) — the robot configuration doesn't declare this capability.
+- **`INCONCLUSIVE`** — no applicable check returned a verdict.
 
-Only `WARN` and `FAIL` lower the overall verdict. **Read the skipped checks
+Coverage counts checks with a `PASS`, `WARN`, or `FAIL` verdict out of all
+applicable checks. **Read the skipped checks
 even when the summary says `PASS`.** A health report is not clearance to move.
 
 ## Supported robots
@@ -119,7 +137,7 @@ even when the summary says `PASS`.** A health report is not clearance to move.
 | Other ROS 2 robots | `robodiag` | Generic discovery, no configuration required |
 | [Mini Pupper 2](docs/reference.md#mini-pupper-2) | `robodiag --rdcd mini_pupper_2` | Standard ROS messages; no battery telemetry expected |
 | [QYRO Q1](docs/reference.md#qyro-q1) | `robodiag --rdcd qyro_q1` | SDK interfaces, including native `aimdk_msgs` |
-| [Q1 workshop configuration](rdcd/qyro_q1_live.yaml) | `robodiag --rdcd qyro_q1_live` | Head IMU topic; no full-body joint stream expected |
+| [Q1 workshop configuration](src/rdcd/qyro_q1_live.yaml) | `robodiag --rdcd qyro_q1_live` | Head IMU topic; no full-body joint stream expected |
 
 **Q1:** Source the workspace containing `aimdk_msgs` and compare the live graph
 with the [Q1 setup guide](docs/reference.md#qyro-q1). The default `/stop`
@@ -129,7 +147,7 @@ publishes a Twist command that Q1 does **not** consume. Use the hardware emergen
 
 A **Robot Diagnostic Capability Description (RDCD)** is a YAML file that maps
 capabilities to topics and message types. For example, the
-[Mini Pupper 2 configuration](rdcd/mini_pupper_2.yaml) omits battery telemetry.
+[Mini Pupper 2 configuration](src/rdcd/mini_pupper_2.yaml) omits battery telemetry.
 RoboDiag therefore treats it as unsupported, not as a failed battery.
 
 Start in generic mode, run `/rdcd-guess my_robot`, and review the suggested
@@ -165,11 +183,13 @@ The last argument limits the samples kept for statistics. In the current
 source, a subscriber receiving 500 messages per second can still retain just
 10 samples per second. The **receive rate** measures arrivals here, not what
 the publisher sent. See [sampling and time alignment](docs/reference.md#topic-sampling).
+With a declared `expected_rate_hz`, the default thresholds are `WARN` below
+80% and `FAIL` below 50% of the expected rate.
 
 ## Offline analysis
 
 With the Python package installed, inspect the timing of a rosbag2 SQLite
-recording without a running robot, ROS 2, or an API key:
+recording without a running robot or ROS 2:
 
 ```bash
 python3 -m robodiag_bag ./recording --expect /imu/data --expect /odom
@@ -178,10 +198,13 @@ python3 -m robodiag_bag ./recording --expect /imu/data --expect /odom
 Pass a bag directory or a `.db3` file. The analyzer checks rates, gaps, jitter,
 and missing topics. It does not decode message contents or read MCAP files.
 
-## Optional AI investigation
+## AI-assisted diagnostics
 
-Install `python3 -m pip install "robodiag-harness[agent]"` and
-[configure an OpenAI-compatible endpoint](docs/reference.md#configuration).
+```bash
+python3 -m pip install "robodiag-harness[agent]"
+```
+
+[Configure an OpenAI-compatible endpoint](docs/reference.md#configuration) and restart `robodiag`.
 After a check, ask a question in the same session:
 
 ```text

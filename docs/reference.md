@@ -1,6 +1,6 @@
 # RoboDiag reference
 
-[Quick start](../README.md#quick-start) · [中文](../README.zh-CN.md) · [Releases](https://github.com/YueBit/robodiag-harness/releases)
+[Quick start](../README.md#quick-start) · [Releases](https://github.com/YueBit/robodiag-harness/releases)
 
 This reference describes the current source tree. Run shell examples from the repository root.
 
@@ -23,7 +23,7 @@ So how does RoboDiag know what to *expect* from a particular robot? It uses **RD
 
 RDCD is written by RoboDiag, not by the robot. The robot doesn't even know it exists; it just publishes its normal interfaces. RDCD is the harness's way of saying: "for *this* robot, I expect these signals."
 
-Here are the topic mappings from the [Mini Pupper 2 RDCD](../rdcd/mini_pupper_2.yaml), omitting metadata and safety flags:
+Here are the topic mappings from the [Mini Pupper 2 RDCD](../src/rdcd/mini_pupper_2.yaml), omitting metadata and safety flags:
 
 ```yaml
 capabilities:
@@ -174,10 +174,11 @@ Capabilities the RDCD doesn't declare are simply "not supported" for that robot.
 
 ```text
 /graph                         ROS graph summary
+/doctor                        ROS environment, discovery, message packages, RDCD and TF clock checks
 /diagnostics                   Standard /diagnostics status
 /control                       ros2_control status
 /check                         Composite read-only health check
-/healthcheck                   Run every diagnostic test and print a summary
+/healthcheck                   Run individual read-only checks with progress, verdict and coverage
 /topic <topic>                 Snapshot one message from a topic
 /sample <topic> [sec] [Hz]     Sample a topic over time
 /tests                         Test catalog
@@ -199,6 +200,12 @@ Capabilities the RDCD doesn't declare are simply "not supported" for that robot.
 /help                          Help
 /quit                          Quit
 ```
+
+`/doctor` reports the ROS distribution, Python version, active domain ID and RMW.
+Other ROS nodes indicate discovery, not proof that the right robot is online.
+With an RDCD, check missing topics, mismatched message types and missing sensor publishers.
+The clock check compares fresh dynamic TF stamps with ROS receipt times, not NTP
+status. No timestamped samples means `SKIP`.
 
 Anything else you type can be handled as natural language, if AI is configured.
 
@@ -258,11 +265,26 @@ Internally that's `NOT_SUPPORTED`. It never drags down overall health. Mini Pupp
 
 `velocity_command_health` checks the command stream only. It can pass when the topic is silent, but that does **not** prove the robot is stationary. Use `cmd_vel_vs_motion` to compare commands with odometry. The command limits are `MAX_CMD_VEL_LINEAR` and `MAX_CMD_VEL_ANGULAR` in `robodiag_core.py`.
 
-`/healthcheck` runs every test in the catalog except the `system_health` composite (which re-runs its sub-tests), prints one table, and reports an overall verdict. `N/A` (not declared for this robot) never counts against the verdict, and `SKIP` (not enough evidence yet) does not degrade it either — only `WARN` and `FAIL` do.
+`/healthcheck` runs individual read-only tests, excluding `system_health` (which repeats its sub-tests) and write-enabled plugins. The live progress bar shows the current test, elapsed time and latest result. The final table includes counts and coverage.
+
+`FAIL` takes precedence over `WARN`, then `PASS`. Without any of those verdicts,
+the overall result is `INCONCLUSIVE`. Coverage is the number of evaluated checks
+divided by all applicable checks, including `SKIP` but excluding `NOT_SUPPORTED`.
+An empty set is shown as 0% (0/0). For example, 3 passes, 1 skip and 2 unsupported
+checks give `PASS` with 75% coverage (3/4).
 
 But a declared capability that *should* exist and is missing at runtime is different — that's a real finding.
 
-Every test run lands in SQLite; review it with `/history`.
+Every test run lands in SQLite; review it with `/history`. Since 0.5.0, history,
+trends, alerts and rolling baselines are scoped to the RDCD robot ID (or `generic`)
+and device ID. The device defaults to `domain-<ROS_DOMAIN_ID>`. Supply a stable
+`--device-id` for each physical robot that shares that scope. This label does not
+select ROS topics or change DDS discovery.
+
+Each launch or change of robot ID starts a new report session. `/report` uses
+only that session's latest result per test, even with concurrent CLI processes.
+Existing pre-0.5 rows are retained in `test_history` with NULL identity fields;
+they are excluded from scoped views rather than assigned to a robot by guesswork.
 
 ## Safety model
 
@@ -434,8 +456,26 @@ export OPENAI_API_KEY=sk-...
 
 ## CLI options
 
+```bash
+robodiag --healthcheck --json --report md --report-path check.md > check.json
+```
+
+Batch mode bypasses the REPL, banner and model clients. `--json` writes one
+JSON document with `overall`, `counts`, `coverage` (`evaluated`, `applicable`,
+`percent`), `results`, `meta`, host information and alerts. With `--report`,
+the document also includes `report_path`. Check the process exit status:
+`0` PASS, `1` WARN, `2` execution/configuration error, `3` FAIL, `4` INCONCLUSIVE.
+Configuration errors can occur before a report is available; inspect stderr.
+
 | Option | Default | Purpose |
 |---|---|---|
+| `--healthcheck` | off | Run individual read-only checks once and exit |
+| `--json` | off | Machine-readable output for `--healthcheck` |
+| `--report md\|html` | none | Also export a Markdown or HTML report in batch mode |
+| `--report-path` | generated | Output file for `--report` |
+| `--device-id` | `ROBODIAG_DEVICE_ID` or ROS domain | Select local history and baseline scope |
+| `--no-banner` | `ROBODIAG_NO_BANNER=1` to disable | Skip animation and title, keep session details |
+| `--version` | — | Print version and exit |
 | `--rdcd` | none | Robot ID or RDCD YAML path |
 | `--profile` | `ROBODIAG_PROFILE` or none | Threshold profile name |
 | `--controller-manager` | `/controller_manager` | ros2_control manager namespace |
@@ -460,9 +500,18 @@ export OPENAI_API_KEY=sk-...
 | `ROBODIAG_MAX_JOINT_STATE_AGE_S` | `1.0` | Maximum joint-state age |
 | `ROBODIAG_TF_MAX_STAMP_OFFSET_S` | `0.5` | Max `/tf` header-stamp vs receive-time offset |
 | `ROBODIAG_TF_STALE_S` | `2.0` | A dynamic transform silent this long is stale |
+| `ROBODIAG_RATE_WARN_RATIO` | `0.8` | Warn when observed / expected rate is below this ratio |
+| `ROBODIAG_RATE_FAIL_RATIO` | `0.5` | Fail below this ratio |
 | `ROBODIAG_DB` | `~/.robodiag_ros2.db` | History database |
 
 ### Per-robot profiles
+
+Rates use incoming messages before downsampling. With `expected_rate_hz: 500`,
+250 Hz is `WARN` and 400 Hz meets the rate requirement. Set `0 < fail <= warn <= 1`.
+The joint, IMU, odometry and command tests check their own streams. Other
+declared rates are sampled during `declared_capability_check`. Without an
+expected rate, the original per-test limits apply. Leave the rate unset for
+event-driven commands. Low receive rates can also indicate DDS or host load.
 
 Put `ROBODIAG_*` thresholds in `~/.robodiag/profiles/<name>.env` (same `KEY=VALUE` format as `~/.robodiag.env`) and start with `robodiag --profile <name>` (or `ROBODIAG_PROFILE=<name>`). Profile values are defaults: a variable already set in the real environment wins.
 
@@ -471,7 +520,7 @@ Put `ROBODIAG_*` thresholds in `~/.robodiag/profiles/<name>.env` (same `KEY=VALU
 > **Safety:** The default `/stop` publishes `geometry_msgs/Twist` on `/cmd_vel`.
 > QYRO Q1 does not consume that command. Use the hardware emergency stop.
 
-`rdcd/qyro_q1.yaml` describes the QYRO Q1 humanoid, which publishes the `aimdk_msgs`
+`src/rdcd/qyro_q1.yaml` describes the QYRO Q1 humanoid, which publishes the `aimdk_msgs`
 message family rather than the standard `sensor_msgs` topics the tests used to assume.
 The health tests normalize non-standard message shapes by declared type, so — with
 the RDCD loaded — `joint_states_health`, `battery_health`, `velocity_command_health` and
@@ -529,7 +578,7 @@ libraries, e.g.
 
 * `/report [md|html] [path]` exports this session's latest result per test (with timestamps), evidence, diagnosis and host info (default `~/.robodiag/reports/`).
 * `/trend` shows history alerts (repeated failures, regressions, slowdowns); also printed after `/run` and `/check`.
-* `/bag <path>` (or `python3 robodiag_bag.py <path> [--expect /topic]`) checks a rosbag2 `.db3` offline: rate, gaps, stopped or missing topics. No MCAP, no message contents.
+* `/bag <path>` (or `python3 -m robodiag_bag <path> [--expect /topic]` after installation) checks a rosbag2 `.db3` offline: rate, gaps, stopped or missing topics. No MCAP, no message contents.
 
 ## How it works
 
@@ -566,17 +615,17 @@ RDCD decides which capabilities apply. The ROS graph provides the actual runtime
 
 | File | Purpose | ROS required? |
 |---|---|---|
-| `robodiag_ros2.py` | ROS node, CLI, REPL, topic tools, AI integration | Yes |
-| `robodiag_core.py` | Test runner, history, Safety Gate, deterministic core | No |
-| `robodiag_rdcd.py` | RDCD loading, validation, capability status | No |
-| `robodiag_jev.py` | Jev routing and diagnostic state | No |
-| `robodiag_config.py` | Env / `~/.robodiag.env` resolution and threshold profiles | No |
-| `robodiag_report.py` | Report export (Markdown/HTML) and history trend alerts | No |
-| `robodiag_bag.py` | Offline rosbag2 (sqlite3) health analysis | No |
 | `robodiag` | Launcher | Shell / ROS environment |
-| `rdcd/mini_pupper_2.yaml` | First robot-specific RDCD | No |
-| `rdcd/qyro_q1.yaml` | QYRO Q1 (aimdk_msgs) robot-specific RDCD | No |
-| `rdcd/qyro_q1_live.yaml` | Observed Q1 workshop configuration | No |
+| `src/robodiag_ros2.py` | ROS node, CLI, REPL, topic tools, AI integration | Yes |
+| `src/robodiag_core.py` | Test runner, history, Safety Gate, deterministic core | No |
+| `src/robodiag_rdcd.py` | RDCD loading, validation, capability status | No |
+| `src/robodiag_jev.py` | Jev routing and diagnostic state | No |
+| `src/robodiag_config.py` | Env / `~/.robodiag.env` resolution and threshold profiles | No |
+| `src/robodiag_report.py` | Report export (Markdown/HTML) and history trend alerts | No |
+| `src/robodiag_bag.py` | Offline rosbag2 (sqlite3) health analysis | No |
+| [`src/rdcd/`](../src/rdcd/) | Bundled robot descriptions for Mini Pupper 2 and QYRO Q1 | No |
+| `src/robodiag_assets/` | Fonts and logo embedded in HTML reports | No |
+| [`tests/`](../tests/) | Regression and smoke tests | Only ROS adapter tests |
 
 The deterministic core, RDCD logic, and Jev routing can all be tested without a running ROS environment.
 
@@ -628,7 +677,7 @@ python3 -m pytest -q
 ruff check .
 ```
 
-Install `pytest` and `ruff` for these checks. `test_ros2_sampling.py` additionally requires a sourced ROS 2 environment and the CLI dependencies; it skips when `rclpy` is absent.
+Install `pytest` and `ruff` for these checks. `test_cli.py` and `test_ros2_sampling.py` additionally require a sourced ROS 2 environment and the CLI dependencies; they skip when `rclpy` is absent.
 
 `test_core.py` — deterministic test runner, history, Safety Gate.
 

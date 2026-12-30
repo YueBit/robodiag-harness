@@ -13,8 +13,7 @@ Only ``robodiag_core`` and ``robodiag_jev`` are imported — neither touches
 rclpy, rich, or any AI client.
 
 Usage:
-    python3 -m unittest test_core        # or:  python3 test_core.py
-    pytest test_core.py                  # also works
+    python3 -m pytest tests/test_core.py
 """
 
 from __future__ import annotations
@@ -1038,12 +1037,34 @@ class TestQyroTypeAwareTests(unittest.TestCase):
 
     def _run(self, test_id, node):
         from robodiag_rdcd import load_rdcd
-        rdcd = load_rdcd(str(Path(__file__).resolve().parent / "rdcd" / "qyro_q1.yaml"))
+        rdcd = load_rdcd(Path(core.__file__).parent / "rdcd" / "qyro_q1.yaml")
         # NOTE: runner.run() must stay inside the tempdir block — HistoryStore
         # opens SQLite lazily, so running after the block would hit a deleted path.
         with tempfile.TemporaryDirectory() as d:
             runner = core.TestRunner(node, core.HistoryStore(Path(d) / "h.db"), rdcd=rdcd)
             return runner.run(test_id)
+
+    def test_expected_rate_uses_receipts_not_retained_samples(self):
+        for hz, expected in [(20, "FAIL"), (249, "FAIL"), (250, "WARN"), (399, "WARN"), (400, "PASS"), (500, "PASS")]:
+            with self.subTest(hz=hz):
+                node = mock.Mock()
+                node.sample_topic.return_value = {
+                    "ok": True, "samples": 25, "effective_rate_hz": 10, "received_rate_hz": hz,
+                    "type": "aimdk_msgs/msg/JointStateArray",
+                    "last": {"joints": [{"name": "knee", "position": 0.5}]},
+                }
+                result = self._run("joint_states_health", node)
+                self.assertEqual(result["result"], expected, result["summary"])
+                self.assertEqual(result["evidence"][0]["value"]["received_ratio"], hz / 500)
+
+    def test_rate_profile_overrides_and_validation(self):
+        node = mock.Mock()
+        node.sample_topic.return_value = dict(ok=True, samples=10, received_rate_hz=200, last={"_joints": {"a": {"position": 0}}})
+        with mock.patch.dict("os.environ", ROBODIAG_RATE_FAIL_RATIO="0.2", ROBODIAG_RATE_WARN_RATIO="0.4"):
+            self.assertEqual(self._run("joint_states_health", node)["result"], "PASS")
+        with mock.patch.dict("os.environ", ROBODIAG_RATE_FAIL_RATIO="0.9", ROBODIAG_RATE_WARN_RATIO="0.6"):
+            with self.assertRaises(ValueError):
+                core.rate_thresholds()
 
     def test_joint_states_health_parses_joint_state_array(self):
         node = mock.Mock()

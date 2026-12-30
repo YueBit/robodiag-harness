@@ -38,6 +38,25 @@ class TestTrend(unittest.TestCase):
 
 
 class TestReport(unittest.TestCase):
+    def test_no_evaluated_checks_is_inconclusive(self):
+        for states in [[], ["SKIP"], ["NOT_SUPPORTED"], ["NOT_SUPPORTED", "SKIP"]]:
+            with self.subTest(states=states):
+                data = rep.build_report_data([_row(i, str(i), s) for i, s in enumerate(states)])
+                self.assertEqual(data["overall"], "INCONCLUSIVE")
+                self.assertEqual(data["coverage"]["percent"], 0)
+                self.assertIn("Coverage: 0%", rep.render_markdown(data))
+                self.assertIn("INCONCLUSIVE", rep.render_html(data))
+
+    def test_coverage_omits_unsupported_and_preserves_composite(self):
+        states = ["PASS", "FAIL", "WARN", "SKIP", "NOT_SUPPORTED"]
+        rows = [_row(i, str(i), s) for i, s in enumerate(states)]
+        composite = dict(_row(9, "system_health", "FAIL"), evidence=rows)
+        for results in (rows, [composite]):
+            data = rep.build_report_data(results)
+            self.assertEqual(data["coverage"], {"evaluated": 3, "applicable": 4, "percent": 75})
+            self.assertIn("Coverage: 75% (3/4)", rep.render_html(data))
+            self.assertEqual(data["overall"], "FAIL")
+
     def _data(self):
         results = [_row(1, "imu", "PASS"), _row(2, "battery", "FAIL")]
         results[1]["evidence"] = [{"source": "/battery", "metric": "pct", "value": 0.02, "quality": "measured"}]
@@ -78,6 +97,42 @@ class TestReport(unittest.TestCase):
             rows = h.full(10)
             self.assertEqual([r["test_id"] for r in rows], ["a", "b"])
             self.assertEqual(rows[0]["evidence"][0]["metric"], "m")
+
+
+class TestHistoryIsolation(unittest.TestCase):
+    def test_upgrade_and_concurrent_sessions(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "history.db"
+            con = sqlite3.connect(path)
+            with con:
+                con.execute("CREATE TABLE test_history(id INTEGER PRIMARY KEY, started_at TEXT, test_id TEXT, "
+                            "result TEXT, summary TEXT, duration_ms INTEGER, payload TEXT)")
+                con.execute("INSERT INTO test_history VALUES (1,'old','legacy','FAIL','old',1,'{}')")
+            a = core.HistoryStore(path, "q1", "a")
+            b = core.HistoryStore(path, "q1", "b")
+            other = core.HistoryStore(path, "mini", "a")
+            concurrent = core.HistoryStore(path, "q1", "a")
+            for store, name in [(a, "first"), (b, "second"), (other, "third"), (concurrent, "fourth")]:
+                store.add(TestResult("imu", "PASS", name, [], "same time", 1))
+            self.assertEqual([r["summary"] for r in a.recent()], ["fourth", "first"])
+            self.assertEqual([r["summary"] for r in b.full()], ["second"])
+            self.assertEqual([r["summary"] for r in a.full(session_latest=True)], ["first"])
+            a.switch_robot("mini")
+            self.assertEqual(a.full(session_latest=True), [])
+            self.assertEqual([r["summary"] for r in a.recent()], ["third"])
+            self.assertEqual(con.execute("SELECT summary FROM test_history WHERE id=1").fetchone(), ("old",))
+            con.close()
+
+    def test_baseline_reset_affects_only_current_device(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "history.db"
+            runners = [core.TestRunner(None, core.HistoryStore(path, device_id=device), baseline=core.BaselineStore(path))
+                       for device in ("a", "b")]
+            for runner in runners:
+                runner.baseline.observe(runner.history.scope + ":rate", 30)
+            runners[0].baseline.clear()
+            self.assertFalse(runners[0].baseline.stats())
+            self.assertEqual(len(runners[1].baseline.stats()), 1)
 
 
 def _make_bag(path, topics):

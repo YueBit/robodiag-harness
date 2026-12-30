@@ -10,8 +10,7 @@ These cover the RDCD v0.1 behavior without ROS 2, rich, or any network access:
 - SafetyGate respecting RDCD applicability while staying fail-closed
 
 Usage:
-    python3 -m unittest test_rdcd        # or:  python3 test_rdcd.py
-    pytest test_rdcd.py                  # also works
+    python3 -m pytest tests/test_rdcd.py
 """
 
 from __future__ import annotations
@@ -22,6 +21,8 @@ from pathlib import Path
 
 import robodiag_core as core
 import robodiag_rdcd as rdcd
+
+RDCD_DIR = Path(rdcd.__file__).parent / "rdcd"
 
 MINI_PUPPER_YAML = """
 schema_version: 0.1
@@ -143,7 +144,7 @@ class TestRdcdLoading(unittest.TestCase):
         self.assertNotIn("battery", r.capabilities)
 
     def test_load_shipped_file(self):
-        path = Path(__file__).resolve().parent / "rdcd" / "mini_pupper_2.yaml"
+        path = RDCD_DIR / "mini_pupper_2.yaml"
         r = rdcd.load_rdcd(path)
         self.assertEqual(r.robot_id, "mini_pupper_2")
         self.assertFalse(r.has("battery"))
@@ -292,9 +293,11 @@ class TestTier1Tests(unittest.TestCase):
         res = self._run("odometry_health", rdcd=make_rdcd(), node=node)
         self.assertEqual(res["result"], "FAIL")
 
-    def test_velocity_command_at_rest_passes(self):
+    def test_silent_command_does_not_claim_rest(self):
         res = self._run("velocity_command_health", rdcd=make_rdcd())
         self.assertEqual(res["result"], "PASS")
+        self.assertIn("No velocity commands observed", res["summary"])
+        self.assertNotIn("at rest", res["summary"])
 
     def test_velocity_command_out_of_bounds_warns(self):
         node = FakeNode()
@@ -498,7 +501,7 @@ class TestQyroQ1RdcdFile(unittest.TestCase):
     }
 
     def _load(self) -> rdcd.Rdcd:
-        path = Path(__file__).resolve().parent / "rdcd" / "qyro_q1.yaml"
+        path = RDCD_DIR / "qyro_q1.yaml"
         return rdcd.load_rdcd(path)
 
     def test_loads_and_declares_qyro_capabilities(self):
@@ -538,7 +541,7 @@ class TestQyroQ1LiveRdcdFile(unittest.TestCase):
     }
 
     def _load(self) -> rdcd.Rdcd:
-        path = Path(__file__).resolve().parent / "rdcd" / "qyro_q1_live.yaml"
+        path = RDCD_DIR / "qyro_q1_live.yaml"
         return rdcd.load_rdcd(path)
 
     def test_declares_no_joint_states_and_uses_imu_head(self):

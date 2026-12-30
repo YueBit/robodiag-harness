@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SEVERITY = {"PASS": 0, "NOT_SUPPORTED": 0, "SKIP": 1, "WARN": 2, "FAIL": 3}
+SEVERITY = {"PASS": 0, "NOT_SUPPORTED": 0, "SKIP": 1, "INCONCLUSIVE": 1, "WARN": 2, "FAIL": 3}
 _BADGE = {"PASS": "✅", "NOT_SUPPORTED": "➖", "SKIP": "⏭️", "WARN": "⚠️", "FAIL": "❌"}
 
 
@@ -74,7 +74,7 @@ def format_trend(rows: list[dict[str, Any]], alerts: list[dict[str, Any]]) -> st
         by_test[r["test_id"]].append(r["result"])
     if not by_test:
         return "No test history yet."
-    glyph = {"PASS": ".", "NOT_SUPPORTED": "-", "SKIP": "s", "WARN": "W", "FAIL": "F"}
+    glyph = {"PASS": ".", "NOT_SUPPORTED": "-", "SKIP": "s", "INCONCLUSIVE": "?", "WARN": "W", "FAIL": "F"}
     lines = ["Result history per test (oldest → newest; . pass  W warn  F fail  s skip):"]
     for test_id in sorted(by_test):
         strip = "".join(glyph.get(x, "?") for x in by_test[test_id][-20:])
@@ -117,15 +117,35 @@ def _short(value: Any, limit: int = 300) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def summarize_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    counts: dict[str, int] = defaultdict(int)
+    for row in results:
+        counts[row["result"]] += 1
+    applicable = len(results) - counts.get("NOT_SUPPORTED", 0)
+    evaluated = sum(counts.get(key, 0) for key in ("PASS", "WARN", "FAIL"))
+    overall = next((key for key in ("FAIL", "WARN", "PASS") if key in counts), "INCONCLUSIVE")
+    if counts.keys() - SEVERITY.keys():
+        overall = "FAIL"
+    coverage = {"evaluated": evaluated, "applicable": applicable,
+                "percent": round(100 * evaluated / applicable, 1) if applicable else 0.0}
+    if len(results) == 1 and results[0].get("test_id") == "system_health":
+        subtests = [r for r in results[0].get("evidence", []) if "result" in r and r.get("test_id") != "system_health"]
+        if subtests:
+            coverage = summarize_results(subtests)["coverage"]
+    return {
+        "overall": overall,
+        "counts": dict(counts),
+        "coverage": coverage,
+    }
+
+
 def _overall(results: list[dict[str, Any]]) -> str:
-    worst = max((SEVERITY.get(r["result"], 3) for r in results), default=0)
-    # SKIP means "not enough evidence to judge", not a fault — it must not
-    # drag the overall verdict below PASS. Only WARN / FAIL degrade it.
-    if worst >= SEVERITY["FAIL"]:
-        return "FAIL"
-    if worst >= SEVERITY["WARN"]:
-        return "WARN"
-    return "PASS"
+    return summarize_results(results)["overall"]
+
+
+def format_coverage(data: dict[str, Any]) -> str:
+    c = data["coverage"]
+    return f"Coverage: {c['percent']:g}% ({c['evaluated']}/{c['applicable']})"
 
 
 def build_report_data(
@@ -136,14 +156,10 @@ def build_report_data(
     alerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """``results`` are full test-result dicts (``test_id``, ``result``, ``summary``, ``evidence``...)."""
-    counts: dict[str, int] = defaultdict(int)
-    for r in results:
-        counts[r["result"]] += 1
     return {
         "generated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         "meta": meta or {},
-        "overall": _overall(results),
-        "counts": dict(counts),
+        **summarize_results(results),
         "results": results,
         "conclusion": conclusion or "",
         "host": host or {},
@@ -153,7 +169,7 @@ def build_report_data(
 
 def render_markdown(data: dict[str, Any]) -> str:
     out = ["# RoboDiag diagnostic report", "", f"- Generated: {data['generated_at']}",
-           f"- Overall: {_BADGE.get(data['overall'], '')} **{data['overall']}**"]
+           f"- Overall: {_BADGE.get(data['overall'], '')} **{data['overall']}**", f"- {format_coverage(data)}"]
     for k, v in data["meta"].items():
         out.append(f"- {k}: {v}")
     out.append("- Counts: " + (", ".join(f"{k} {v}" for k, v in sorted(data["counts"].items())) or "none"))
@@ -182,8 +198,8 @@ def render_markdown(data: dict[str, Any]) -> str:
 
 
 def _asset_path(*parts: str) -> Path:
-    """Resolve a bundled asset under the repo's ``assets/`` directory."""
-    return Path(__file__).parent.joinpath("assets", *parts)
+    """Resolve report assets in both source checkouts and installed wheels."""
+    return Path(__file__).parent.joinpath("robodiag_assets", *parts)
 
 
 def _embedded_font() -> str:
@@ -256,7 +272,7 @@ tr:last-child td{border-bottom:none}
 .badge.PASS{background:#ecfdf5;color:#15803d;border-color:#bbf7d0}
 .badge.WARN{background:#fffbeb;color:#b45309;border-color:#fde68a}
 .badge.FAIL{background:#fef2f2;color:#dc2626;border-color:#fecaca}
-.badge.SKIP{background:#f1f5f9;color:#64748b;border-color:#e2e8f0}
+.badge.SKIP,.badge.INCONCLUSIVE{background:#f1f5f9;color:#64748b;border-color:#e2e8f0}
 .badge.NOT_SUPPORTED{background:#f8fafc;color:#94a3b8;border-color:#e2e8f0}
 code{font-family:var(--mono);background:#f1f5f9;padding:1px 5px;border-radius:4px;font-size:.85em}
 pre{background:#0f1117;color:#d7dae0;padding:1rem;border-radius:8px;overflow-x:auto;font-family:var(--mono);font-size:.85em;white-space:pre-wrap;margin:0}
@@ -325,7 +341,7 @@ def render_html(data: dict[str, Any]) -> str:
 <img class="logo" src="{_embedded_logo()}" alt="Robodiag" />
 <div><h1>Robodiag</h1><div class="subtitle">Diagnostic report · {esc(data['generated_at'])}</div></div>
 </div>
-<div class="card overall"><div class="overall-label">Overall</div><div class="overall-value">{badge(data['overall'])}</div><div class="counts">{counts}</div></div>
+<div class="card overall"><div class="overall-label">Overall</div><div class="overall-value">{badge(data['overall'])}</div><div>{format_coverage(data)}</div><div class="counts">{counts}</div></div>
 {meta and f'<div class="card">{meta}</div>'}
 {conclusion}
 {f'<h2>Trend alerts</h2><div class="card"><ul>{alerts}</ul></div>' if alerts else ''}
@@ -343,7 +359,7 @@ def write_report(data: dict[str, Any], path: str | Path | None = None, fmt: str 
     """Write the report; ``fmt`` is ``md`` or ``html`` (a path suffix overrides it). Returns the path."""
     fmt = fmt.lower()
     if path is None:
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         path = Path.home() / ".robodiag" / "reports" / f"report-{stamp}.{'html' if fmt == 'html' else 'md'}"
     path = Path(path).expanduser()
     if path.suffix.lower() in (".html", ".htm"):

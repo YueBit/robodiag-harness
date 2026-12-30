@@ -5,7 +5,7 @@ Runs without ROS 2 or `rich` — it imports robodiag_jev directly and makes a fe
 real calls to the TypeSafe API to verify the router works end-to-end.
 
 Usage:
-    python3 test_jev.py
+    python3 tests/test_jev.py
 
 API key resolution:
     1. JEV_API_KEY (or legacy TYPESAFE_API_KEY) environment variable
@@ -22,7 +22,7 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from robodiag_jev import (  # noqa: E402
     JEV_ACTIONS,

@@ -13,7 +13,7 @@
 set -e
 
 # Resolve the real location of this script, so a `ln -s` into ~/.local/bin (or
-# any other directory) still finds robodiag_ros2.py next to the launcher.
+# any other directory) still finds the source tree.
 SOURCE="${BASH_SOURCE[0]}"
 while [ -h "$SOURCE" ]; do
     DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
@@ -63,4 +63,4 @@ if [ -n "${ROBODIAG_WS:-}" ]; then
     . "$OVERLAY"
 fi
 
-exec python3 "$HERE/robodiag_ros2.py" "$@"
+exec python3 "$HERE/src/robodiag_ros2.py" "$@"

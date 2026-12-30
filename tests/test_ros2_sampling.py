@@ -15,7 +15,7 @@ import robodiag_ros2 as ros
 class TestSampling(unittest.TestCase):
     def test_shared_window_counts_before_downsampling_and_resets(self):
         collectors = {t: ros._TopicCollector("geometry_msgs/msg/Twist") for t in ("/a", "/b")}
-        node = Mock()
+        node = Mock(rdcd=None)
         node._dynamic_subscription.side_effect = lambda t: (collectors[t], collectors[t].type_name, None)
         msg = Twist()
         with patch.object(ros, "time") as clock:

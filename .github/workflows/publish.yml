@@ -32,10 +32,10 @@ jobs:
       - name: Verify tag matches package version
         run: |
           tag_ver="${GITHUB_REF_NAME#v}"
-          pkg_ver="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' robodiag_ros2.py | head -1)"
+          pkg_ver="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' src/robodiag_ros2.py | head -1)"
           echo "tag=${tag_ver} package=${pkg_ver}"
           if [ -z "${pkg_ver}" ] || [ "${tag_ver}" != "${pkg_ver}" ]; then
-            echo "::error::Tag '${tag_ver}' does not match robodiag_ros2.VERSION '${pkg_ver}'. Bump VERSION in robodiag_ros2.py before tagging."
+            echo "::error::Tag '${tag_ver}' does not match robodiag_ros2.VERSION '${pkg_ver}'. Bump VERSION in src/robodiag_ros2.py before tagging."
             exit 1
           fi
 
