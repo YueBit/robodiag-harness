@@ -1,13 +1,9 @@
 include LICENSE
 include NOTICE
 include README.md
-include robodiag_ros2.py
-include robodiag_config.py
-include robodiag_report.py
-include robodiag_bag.py
-include robodiag_jev.py
-include robodiag_core.py
-include robodiag_rdcd.py
-recursive-include rdcd *.yaml *.py
+include CHANGELOG.md
 include robodiag
+recursive-include src *.py *.yaml *.ttf *.woff2 *.png
+recursive-include tests *.py
+recursive-include docs *.md
 recursive-include assets *

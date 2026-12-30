@@ -12,7 +12,7 @@ Two layers:
    the spec.
 
 Usage:
-    python3 test_request_router.py
+    python3 tests/test_request_router.py
 
 Exit codes:
     0  all checks passed (or skipped)
@@ -25,7 +25,7 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from robodiag_jev import (  # noqa: E402
     LANGUAGE_NAMES,

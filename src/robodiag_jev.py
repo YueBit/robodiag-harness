@@ -127,8 +127,9 @@ class Evidence:
 
 @dataclass
 class TestResult:
+    __test__ = False
     test_id: str
-    result: str  # PASS / WARN / FAIL / SKIP
+    result: str  # PASS / WARN / FAIL / SKIP / NOT_SUPPORTED / INCONCLUSIVE
     summary: str
     evidence: list[dict[str, Any]]
     started_at: str

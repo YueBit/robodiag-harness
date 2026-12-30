@@ -31,20 +31,22 @@ Examples
 --------
     source /opt/ros/humble/setup.bash
     source ~/robot_ws/install/setup.bash
-    python3 robodiag_ros2.py
+    python3 src/robodiag_ros2.py
 
-    python3 robodiag_ros2.py --cmd-vel-topic /cmd_vel
-    python3 robodiag_ros2.py --controller-manager /controller_manager
-    python3 robodiag_ros2.py --estop-service /emergency_stop
-    python3 robodiag_ros2.py --rdcd mini_pupper_2
+    python3 src/robodiag_ros2.py --cmd-vel-topic /cmd_vel
+    python3 src/robodiag_ros2.py --controller-manager /controller_manager
+    python3 src/robodiag_ros2.py --estop-service /emergency_stop
+    python3 src/robodiag_ros2.py --rdcd mini_pupper_2
 
 REPL commands
 -------------
     /help
+    /doctor
     /graph
     /diagnostics
     /control
     /check
+    /healthcheck
     /topic /joint_states
     /sample /joint_states 5 5
     /tests
@@ -105,6 +107,7 @@ import sys
 import threading
 import time
 from collections import deque
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from typing import Any, Callable
 
@@ -151,7 +154,7 @@ from robodiag_config import (
     load_env,
     normalize_proxy_env,
 )
-from robodiag_report import analyze_trend, build_report_data, format_trend, latest_per_test, write_report
+from robodiag_report import analyze_trend, build_report_data, format_coverage, format_trend, summarize_results, write_report
 from robodiag_core import (
     SensorAlias,
     match_sensor_alias,
@@ -166,6 +169,7 @@ from robodiag_core import (
     HistoryStore,
     SafetyGate,
     TEST_CATALOG,
+    TF_MAX_STAMP_OFFSET_S,
     TestRunner,
     _jsonable,
     _result_ok,
@@ -177,6 +181,7 @@ from robodiag_core import (
     normalize_battery_sample,
     normalize_joint_sample,
     now_iso,
+    rate_thresholds,
     sample_activity_summary,
     stats_from_samples,
 )
@@ -238,8 +243,8 @@ try:
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 except ImportError as exc:
-    print("RoboDiag requires ROS 2 Python (rclpy).")
-    print("Source your ROS environment first, e.g. source /opt/ros/humble/setup.bash")
+    print("RoboDiag requires ROS 2 Python (rclpy).", file=sys.stderr)
+    print("Source your ROS environment first, e.g. source /opt/ros/humble/setup.bash", file=sys.stderr)
     raise SystemExit(2) from exc
 
 try:
@@ -251,8 +256,8 @@ try:
     from rosidl_runtime_py.convert import message_to_ordereddict
     from rosidl_runtime_py.utilities import get_message
 except ImportError as exc:
-    print(f"Missing ROS package dependency: {exc}")
-    print("For Humble, install common packages such as diagnostic-msgs, sensor-msgs, geometry-msgs.")
+    print(f"Missing ROS package dependency: {exc}", file=sys.stderr)
+    print("For Humble, install common packages such as diagnostic-msgs, sensor-msgs, geometry-msgs.", file=sys.stderr)
     raise SystemExit(2) from exc
 
 try:
@@ -261,10 +266,11 @@ try:
     from rich.markup import escape
     from rich.markdown import Markdown
     from rich.panel import Panel
+    from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
     from rich.table import Table
     from rich.text import Text
 except ImportError as exc:
-    print("Missing Python package 'rich'. Install with: python3 -m pip install --user rich")
+    print("Missing Python package 'rich'. Install with: python3 -m pip install --user rich", file=sys.stderr)
     raise SystemExit(2) from exc
 
 import importlib.util
@@ -306,7 +312,7 @@ class _LazyOpenAI:
         return getattr(self._resolve(), name)
 
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 # Set ROBODIAG_VERBOSE=1 to see per-decision routing probabilities and other
 # diagnostic traces. The default keeps the agent output focused on results.
@@ -329,47 +335,107 @@ BANNER = [
     "██║  ██║╚██████╔╝██████╔╝╚██████╔╝██████╔╝██║██║  ██║╚██████╔╝",
     "╚═╝  ╚═╝ ╚═════╝ ╚═════╝  ╚═════╝ ╚═════╝ ╚═╝╚═╝  ╚═╝ ╚═════╝ ",
 ]
-PALETTE = ["#00E5FF", "#00B8D9", "#7C4DFF", "#B388FF", "#FF4081", "#FF80AB"]
+BANNER_WIDTH = max(map(len, BANNER))
+BANNER_FRAMES = 36
+PALETTE = ("#A5F3FC", "#22D3EE", "#00B8E6", "#2997FF", "#627CFF", "#9985FA")
+_PULSE = (
+    "         ╭╮          ",
+    "         ││          ",
+    "   ╭╮    ││   ╭──╮   ",
+    "───╯╰──╮ ││ ╭─╯  ╰───",
+    "       ╰─╯│ │        ",
+    "          ╰─╯        ",
+)
 
 
 def banner_text(frame: int, width: int | None = None) -> Text:
-    pad = " "
-    if width:
-        bw = max(len(line) for line in BANNER)
-        pad = " " * max(0, (width - bw) // 2)
+    pad = " " * max(0, (width - BANNER_WIDTH) // 2) if width else " "
+    head = frame * 3
     t = Text()
     for li, line in enumerate(BANNER):
         t.append(pad)
         for ci, ch in enumerate(line):
-            if ch == " ":
-                t.append(ch)
+            age = head - ci
+            if age < 0:
+                t.append("─" if li == 3 else " ", style="#16465B")
+            elif age < 12:
+                pulse = _PULSE[li][ci % len(_PULSE[li])]
+                t.append(pulse, style="#ECFEFF" if age < 3 else "#2DD4BF")
+            elif ch == " ":
+                t.append(" ")
+            elif age < 18 + (ci * 7 + li * 3) % 5:
+                t.append("░▒▓"[(age - 12) // 4], style="#38BDF8")
             else:
-                t.append(ch, style=PALETTE[(ci + li * 2 + frame) % len(PALETTE)])
+                shine = abs((frame - 25) * 8 - ci - 2 * li)
+                style = "#F0FDFF" if shine < 3 else "#67E8F9" if shine < 7 else PALETTE[li]
+                t.append(ch, style=style)
         if li < len(BANNER) - 1:
             t.append("\n")
     return t
 
 
 def play_banner() -> None:
+    if not console.is_terminal or console.width < BANNER_WIDTH or console.height < 20:
+        console.print(Text("RoboDiag", style="bold #22D3EE").append(f"  ·  ROS 2  ·  v{VERSION}", style="dim"))
+        return
     console.clear()
-    w, h = console.width, console.height
-    top_pad = max(0, (h - len(BANNER) - 7) // 2)
-    console.print("\n" * top_pad, end="")
-    with Live(banner_text(0, w), console=console, refresh_per_second=30) as live:
-        for frame in range(1, 12):
-            time.sleep(0.045)
-            live.update(banner_text(frame, w))
+    w = console.width
+    with Live(banner_text(0, w), console=console, auto_refresh=False) as live:
+        start = time.monotonic()
+        for frame in range(1, BANNER_FRAMES + 1):
+            # Skip overdue frames on slow remote terminals without extending startup.
+            delay = start + frame / 30 - time.monotonic()
+            if delay < 0 and frame != BANNER_FRAMES:
+                continue
+            time.sleep(max(0, delay))
+            live.update(banner_text(frame, w), refresh=True)
     console.print()
     console.print(
-        Text("ROS 2 Diagnostic Harness", style="bold #B388FF")
+        Text("ROS 2 Diagnostic Harness", style="bold #22D3EE")
         .append(f"  ·  v{VERSION}", style="dim"),
         justify="center",
     )
-    console.print(
-        Text("Graph → Evidence → Test → Diagnosis", style="dim italic"),
-        justify="center",
-    )
+
+
+def print_startup(
+    summary: dict[str, int], args: argparse.Namespace, agent: str | None,
+    request_model: str | None, diagnostic_model: str | None, rdcd: Rdcd | None = None,
+) -> None:
+    compact = console.width < 64
+
+    def row(label: str, value: str) -> None:
+        prefix = f"{label:<13}" if compact else f"  {label:<15}"
+        if len(prefix) + len(value) > console.width:
+            prefix = f"{label}\n  " if compact else f"  {label}\n    "
+        console.print(Text(prefix, style="#38BDF8").append(value))
+
     console.print()
+    row("Robot", rdcd.name if rdcd else "Generic ROS 2")
+    row("RDCD", rdcd.robot_id if rdcd else "Off")
+    if args.device_id:
+        row("Device", args.device_id)
+    counts = []
+    for key in ("nodes", "topics", "services"):
+        count = summary[key]
+        counts.append(f"{count} {key[:-1] if count == 1 else key}")
+    row("ROS graph", " · ".join(counts))
+    row("Stop topic", args.cmd_vel_topic)
+    if args.estop_service:
+        row("Stop service", args.estop_service)
+    row("AI agent", agent or "Off")
+    if request_model and request_model == diagnostic_model:
+        row("Jev router", request_model)
+    elif request_model or diagnostic_model:
+        row("Jev requests", request_model or "Off")
+        row("Jev diagnosis", diagnostic_model or "Off")
+    else:
+        row("Jev router", "Off · LLM function calling" if agent else "Off")
+    row("History DB", args.db)
+    console.print()
+    if compact:
+        console.print("[bold #22D3EE]/healthcheck   /help   /quit[/]")
+    else:
+        console.print("  [bold #22D3EE]/healthcheck[/]  Run checks    [bold #22D3EE]/help[/]  All commands    [bold #22D3EE]/quit[/]  Exit")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -450,20 +516,24 @@ class _TopicCollector:
         self._min_interval = 0.0
         self._last_kept = 0.0
         self._sink: list[dict[str, Any]] = []
+        self.received = 0
+        self.times: list[float] = []
         self._first: dict[str, Any] | None = None
         self._first_at: str | None = None
         self._error: str | None = None
         self.first_event = threading.Event()
-        self.done_event = threading.Event()
+        self.discovered = threading.Event()
 
     def on_message(self, msg: Any) -> None:
+        if not self.discovered.is_set():
+            self.discovered.set()
         with self._lock:
             if not self._collecting:
                 return
             now = time.monotonic()
-            if now - self._start > self._duration:
-                self.done_event.set()
+            if now - self._start >= self._duration:
                 return
+            self.received += 1
             if now - self._last_kept < self._min_interval:
                 return
             self._last_kept = now
@@ -472,7 +542,6 @@ class _TopicCollector:
             except Exception as exc:  # noqa: BLE001
                 self._error = f"message conversion failed: {type(exc).__name__}: {exc}"
                 self.first_event.set()
-                self.done_event.set()
                 return
             if self._first is None:
                 self._first = data
@@ -480,21 +549,23 @@ class _TopicCollector:
                 self.first_event.set()
             if self._sample:
                 self._sink.append(data)
+                self.times.append(now)
 
-    def start(self, duration_s: float, rate_hz: float, sample: bool) -> None:
+    def start(self, duration_s: float, rate_hz: float, sample: bool, start: float | None = None) -> None:
         with self._lock:
             self._collecting = True
             self._sample = sample
-            self._start = time.monotonic()
+            self._start = time.monotonic() if start is None else start
             self._duration = duration_s
             self._min_interval = 0.0 if rate_hz <= 0 else 1.0 / rate_hz
-            self._last_kept = 0.0
+            self._last_kept = -math.inf
+            self.received = 0
+            self.times = []
             self._sink = []
             self._first = None
             self._first_at = None
             self._error = None
             self.first_event.clear()
-            self.done_event.clear()
 
     def finish(self) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str | None, str | None]:
         with self._lock:
@@ -889,43 +960,54 @@ class HarnessNode(Node):
         duration_s: float = 5.0,
         rate_hz: float = 5.0,
     ) -> dict[str, Any]:
+        return self.sample_topics((topic,), duration_s, rate_hz)[0][0]
+
+    def sample_topics(
+        self, topics: tuple[str, ...], duration_s: float, rate_hz: float,
+    ) -> list[tuple[dict[str, Any], list[tuple[float, dict[str, Any]]]]]:
+        """Arm all subscriptions before waiting; keep timed frames out of persisted summaries."""
         duration_s = max(0.5, min(float(duration_s), 30.0))
         rate_hz = max(0.2, min(float(rate_hz), 50.0))
-        collector, type_name, err = self._dynamic_subscription(topic)
-        if err:
-            return {"ok": False, "error": err, "topic": topic}
-        assert collector is not None and type_name is not None
-
-        collector.start(duration_s, rate_hz=rate_hz, sample=True)
+        subscriptions = {topic: self._dynamic_subscription(topic) for topic in topics}
+        active = {t: c for t, (c, _, err) in subscriptions.items() if c is not None and not err}
+        # Exclude initial DDS matching latency from the shared measurement window.
+        if self.rdcd:
+            deadline = time.monotonic() + 0.5
+            for spec in self.rdcd.capabilities.values():
+                if spec.expected_rate_hz and spec.topic in active:
+                    active[spec.topic].discovered.wait(max(0, deadline - time.monotonic()))
+        start = time.monotonic()
+        finished = {}
         try:
-            # Sampling is based on wall time; the executor receives callbacks in background.
-            collector.done_event.wait(duration_s + 0.15)
+            for collector in active.values():
+                collector.start(duration_s, rate_hz, sample=True, start=start)
+            if active:
+                time.sleep(max(0.0, start + duration_s - time.monotonic()))
         finally:
-            rows, _, _, conv_err = collector.finish()
+            for topic, collector in active.items():
+                finished[topic] = collector.finish()
 
-        if conv_err:
-            return {"ok": False, "topic": topic, "type": type_name, "error": conv_err}
-        if not rows:
-            return {
-                "ok": False,
-                "topic": topic,
-                "type": type_name,
-                "error": f"no samples received during {duration_s:.1f}s",
+        results = []
+        for topic in topics:
+            collector, type_name, err = subscriptions[topic]
+            if err or collector is None:
+                results.append(({"ok": False, "error": err, "topic": topic}, []))
+                continue
+            rows, _, _, conv_err = finished[topic]
+            summary = {
+                "topic": topic, "type": type_name, "duration_s": duration_s,
+                "received": collector.received,
+                "received_rate_hz": round(collector.received / duration_s, 3),
+                "requested_rate_hz": rate_hz, "samples": len(rows),
+                "effective_rate_hz": round(len(rows) / duration_s, 3),
             }
-
-        stats = stats_from_samples(rows)
-        return {
-            "ok": True,
-            "topic": topic,
-            "type": type_name,
-            "duration_s": duration_s,
-            "requested_rate_hz": rate_hz,
-            "samples": len(rows),
-            "effective_rate_hz": round(len(rows) / duration_s, 3),
-            "statistics": stats,
-            "first": rows[0],
-            "last": rows[-1],
-        }
+            if conv_err or not rows:
+                summary.update(ok=False, error=conv_err or f"no samples received during {duration_s:.1f}s")
+                results.append((summary, []))
+                continue
+            summary.update(ok=True, statistics=stats_from_samples(rows), first=rows[0], last=rows[-1])
+            results.append((summary, list(zip(collector.times, rows))))
+        return results
 
     # ── ros2_control ─────────────────────────────────────────────────────────
     def _wait_future(self, future: Any, timeout_s: float) -> tuple[bool, Any]:
@@ -1454,8 +1536,8 @@ Rules:
 - Never invent evidence that is not in the provided records.
 - If a check's result is already in the evidence, report the result; do not
   present that check as a recommendation for the operator to run.
-- A test reported as SKIP / NOT_SUPPORTED because the robot does not declare
-  that capability is "not applicable", not an unverified gap.
+- NOT_SUPPORTED means the robot does not declare the capability. SKIP and
+  INCONCLUSIVE are not evidence of health. Command silence alone cannot prove rest.
 - Reply in the same language as the operator's symptom; if it is unclear, reply
   in English.
 """
@@ -2006,8 +2088,8 @@ _LANG: dict[str, dict[str, str]] = {
         "joints_no_named": "JointState received but no named joints found.",
         "joint_pos": "{name}: {pos} rad",
         "joint_pos_unavailable": "{name}: position unavailable",
-        "js_rate": "/joint_states: {rate} Hz\nSamples: {n} over {d} s",
-        "js_rate_fail": "/joint_states sampling failed",
+        "js_rate": "{topic}: {rate} Hz\nReceived: {n} over {d} s",
+        "js_rate_fail": "Joint-state sampling failed",
         "history_latest": "Latest {test_id}: {result}",
         "history_run": "Run: {time}",
         "history_summary": "Summary: {summary}",
@@ -2045,8 +2127,8 @@ _LANG: dict[str, dict[str, str]] = {
         "joints_no_named": "已收到 JointState，但未发现具名关节。",
         "joint_pos": "{name}：{pos} rad",
         "joint_pos_unavailable": "{name}：位置不可用",
-        "js_rate": "/joint_states：{rate} Hz\n样本：{n}，{d} 秒",
-        "js_rate_fail": "/joint_states 采样失败",
+        "js_rate": "{topic}：{rate} Hz\n接收：{n}，{d} 秒",
+        "js_rate_fail": "关节状态采样失败",
         "history_latest": "最新 {test_id}：{result}",
         "history_run": "运行时间：{time}",
         "history_summary": "摘要：{summary}",
@@ -2197,8 +2279,9 @@ def _fmt_joint_state_rate(s: dict[str, Any], lang: str = "en") -> str:
     return _t(
         lang,
         "js_rate",
-        rate=f"{s.get('effective_rate_hz', 0):.1f}",
-        n=s.get("samples", 0),
+        topic=s["topic"],
+        rate=f"{s['received_rate_hz']:.1f}",
+        n=s["received"],
         d=f"{s.get('duration_s', 0):.1f}",
     )
 
@@ -2271,8 +2354,10 @@ def handle_query(
         console.print(_fmt_joint_states(node.joint_state_cached(), lang))
     elif tool == "sample_topic":
         if capability == "joint_state_rate":
-            with console.status("[bold #00E5FF]Sampling /joint_states…[/bold #00E5FF]"):
-                s = node.sample_topic("/joint_states", duration_s=2.0, rate_hz=50.0)
+            spec = node.rdcd.get("joint_states") if node.rdcd else None
+            topic = spec.topic if spec else "/joint_states"
+            with console.status(f"[bold #00E5FF]Sampling {topic}…[/bold #00E5FF]"):
+                s = node.sample_topic(topic, duration_s=2.0, rate_hz=50.0)
             console.print(_fmt_joint_state_rate(s, lang))
         else:  # topic_statistics
             topic = resolve_topic(text, node, getattr(gate, "rdcd", None))
@@ -2424,6 +2509,7 @@ def handle_chat(
 # CLI rendering
 # ──────────────────────────────────────────────────────────────────────────────
 _HELP_COMMANDS: list[tuple[str, str]] = [
+    ("/doctor", "Check ROS environment, discovery, message types and clock skew"),
     ("/graph", "ROS graph summary"),
     ("/diagnostics", "Standard /diagnostics status"),
     ("/control", "ros2_control status"),
@@ -2432,7 +2518,7 @@ _HELP_COMMANDS: list[tuple[str, str]] = [
     ("/topic <topic>", "Snapshot one message from a topic"),
     ("/sample <topic> [sec] [Hz]", "Sample a topic over time and compute statistics"),
     ("/tests", "Test catalog"),
-    ("/run <test_id>", "Run a deterministic test (all read-only in v0.2)"),
+    ("/run <test_id>", "Run a deterministic test"),
     ("/history [n]", "Recent n test runs"),
     ("/baseline [reset]", "Show (or clear) the rolling drift baseline"),
     ("/safety", "Show the motion Safety Gate"),
@@ -2463,19 +2549,20 @@ HELP = f"""[bold]RoboDiag ROS 2 Harness v{VERSION}[/bold]
 
 {_format_help_commands()}
 
-Any other input is routed by Jev (System 1) first:
+With Jev enabled, natural-language requests are routed by intent:
   QUERY     → one deterministic lookup → concise answer
   DIAGNOSIS → Jev evidence loop → LLM explanation
   ACTION    → deterministic read-only test / software stop
   CHAT      → lightweight reply (no tools)
 
-Diagnosis requires JEV_API_KEY + an LLM key (LLM_API_KEY / OPENAI_API_KEY).
+Jev-assisted diagnosis requires JEV_API_KEY + an LLM key (LLM_API_KEY / OPENAI_API_KEY).
 Simple queries and actions work with only JEV_API_KEY. With only an LLM key
 set, the classic LLM function-calling agent is used.
 """
 
 # Slash commands offered by the completion menu (name, description).
 REPL_COMMANDS: list[tuple[str, str]] = [
+    ("/doctor", "Check ROS environment and connectivity"),
     ("/help", "Show help"),
     ("/graph", "ROS graph summary"),
     ("/diagnostics", "Standard /diagnostics status"),
@@ -2650,13 +2737,126 @@ def print_diagnostics(d: dict[str, Any]) -> None:
     console.print(t)
 
 
+RESULT_COLORS = {"PASS": "green", "WARN": "yellow", "FAIL": "red", "SKIP": "cyan",
+                 "INCONCLUSIVE": "cyan", "NOT_SUPPORTED": "dim"}
+EXIT_CODES = {"PASS": 0, "WARN": 1, "FAIL": 3, "INCONCLUSIVE": 4}
+
+
+def doctor(node: HarnessNode) -> list[tuple[str, str, str]]:
+    from rclpy.utilities import get_rmw_implementation_identifier
+
+    graph = node.inspect_graph()
+    summary = graph["summary"]
+    topics = {t["name"]: t["types"] for t in graph["topics"]}
+    peers = max(0, summary["nodes"] - 1)
+    rows = [
+        ("ROS distribution", "INFO", os.environ.get("ROS_DISTRO", "not set")),
+        ("Python", "INFO", sys.version.split()[0]),
+        ("ROS_DOMAIN_ID", "INFO", str(node.context.get_domain_id())),
+        ("RMW", "INFO", get_rmw_implementation_identifier()),
+        ("ROS graph", "PASS" if summary["nodes"] else "FAIL",
+         f"Nodes: {summary['nodes']} · Topics: {summary['topics']} · Services: {summary['services']}"),
+        ("Robot discovery", "PASS" if peers else "WARN",
+         f"{peers} other ROS node(s) visible" if peers else "Only RoboDiag visible; check ROS_DOMAIN_ID and DDS discovery"),
+    ]
+    types = {t for names in topics.values() for t in names}
+    if node.rdcd:
+        issues = []
+        for name in node.rdcd.declared():
+            spec = node.rdcd.get(name)
+            types.add(spec.message_type)
+            status = capability_status(node.rdcd, name, topics)
+            if status != AVAILABLE:
+                issues.append(f"{spec.topic}: {status}")
+            elif name != "velocity_command" and not node.count_publishers(spec.topic):
+                issues.append(f"{spec.topic}: no publisher")
+        rows.append(("RDCD", "WARN" if issues else "PASS", "; ".join(issues) or node.rdcd.robot_id))
+    else:
+        rows.append(("RDCD", "SKIP", "Generic mode"))
+    missing = []
+    for name in sorted(types):
+        try:
+            get_message(name)
+        except (ImportError, AttributeError, ValueError, OSError):
+            missing.append(name)
+    rows.append(("Message packages", "WARN" if missing else "PASS",
+                 "Cannot import: " + ", ".join(missing) if missing else f"{len(types)} message types available"))
+    tf = node.sample_tf(duration_s=1.0) if "/tf" in topics else {}
+    offsets = [abs(e["stamp_offset_s"]) for e in tf.get("edges", [])
+               if not e.get("static") and e.get("count") and e.get("stamp_offset_s") is not None]
+    if offsets:
+        worst = max(offsets)
+        limit = env_float("ROBODIAG_TF_MAX_STAMP_OFFSET_S", TF_MAX_STAMP_OFFSET_S)
+        rows.append(("Clock sync", "WARN" if worst > limit else "PASS",
+                     f"Max dynamic TF stamp offset {worst:.3f}s (limit {limit:g}s)"))
+    else:
+        rows.append(("Clock sync", "SKIP", tf.get("error") or "No fresh, timestamped dynamic TF"))
+    return rows
+
+
+def print_results(title: str, rows: list[tuple[str, str, str]]) -> None:
+    table = Table(title=title, border_style="#00E5FF")
+    for label in ("Check", "Result", "Summary"):
+        table.add_column(label, overflow="fold")
+    for name, status, detail in rows:
+        table.add_row(Text(name), Text(status, style=RESULT_COLORS.get(status, "dim")), Text(detail))
+    console.print(table)
+
+
+def run_healthcheck(runner: TestRunner, *, quiet: bool = False) -> list[dict[str, Any]]:
+    ids = [tid for tid, spec in TEST_CATALOG.items() if tid != "system_health" and not spec.get("writes")]
+    results = []
+    with Progress(SpinnerColumn(), BarColumn(), TextColumn("{task.completed}/{task.total}"),
+                  TextColumn("{task.description}", markup=False), TimeElapsedColumn(),
+                  TextColumn("{task.fields[last]}", markup=False),
+                  console=console, transient=True, disable=quiet or not console.is_terminal) as progress:
+        task = progress.add_task("Starting checks", total=len(ids), last="")
+        for tid in ids:
+            progress.update(task, description=tid, refresh=True)
+            results.append(runner.run(tid))
+            progress.update(task, advance=1, last=f"{tid}: {results[-1]['result']}")
+    if not quiet:
+        print_results("Health check", [(r["test_id"], r["result"], r["summary"]) for r in results])
+        verdict = summarize_results(results)
+        overall = verdict["overall"]
+        counts = " · ".join(f"{n} {status}" for status, n in verdict["counts"].items())
+        console.print(f"Overall: [{RESULT_COLORS[overall]}]{overall}[/] · {format_coverage(verdict)} · {counts}")
+    return results
+
+
+def session_report(runner: TestRunner, results: list[dict[str, Any]], conclusion: str = "") -> dict[str, Any]:
+    history = runner.history
+    return build_report_data(
+        results, conclusion=conclusion,
+        meta={"RDCD": runner.rdcd.name if runner.rdcd else "generic", "Version": VERSION,
+              "robot_id": history.robot_id, "device_id": history.device_id, "session_id": history.session_id},
+        host=host_resources(), alerts=analyze_trend(history.full(300)),
+    )
+
+
+def run_batch(runner: TestRunner, args: argparse.Namespace) -> int:
+    results = run_healthcheck(runner, quiet=args.json)
+    data = session_report(runner, results)
+    if args.report:
+        path = write_report(data, args.report_path, args.report)
+        data["report_path"] = str(path)
+        if not args.json:
+            console.print(Text(f"Report written to {path}"))
+    failed = [r["test_id"] for r in results if not r.get("ok", True)]
+    if failed:
+        data["error"] = "Could not execute: " + ", ".join(failed)
+    if args.json:
+        print(json.dumps(_jsonable(data), ensure_ascii=False, allow_nan=False), file=args.json_output)
+    return 2 if failed else EXIT_CODES[data["overall"]]
+
+
 def print_test(result: dict[str, Any]) -> None:
     status = result.get("result", "?")
     if status == "NOT_SUPPORTED":
         display, color = "N/A", "dim"
     else:
         display = status
-        color = {"PASS": "green", "WARN": "yellow", "FAIL": "red", "SKIP": "cyan"}.get(status, "white")
+        color = RESULT_COLORS.get(status, "white")
     console.print(
         Panel(
             f"[{color}][bold]{display}[/bold][/{color}]  {result.get('summary', '')}\n"
@@ -2679,7 +2879,7 @@ def print_sample(s: dict[str, Any], max_rows: int = 30) -> None:
         console.print(f"[red]{s.get('error')}[/red]")
         return
     t = Table(
-        title=f"{s['topic']} · {s['samples']} samples · {s['effective_rate_hz']} Hz",
+        title=f"{s['topic']} · received {s['received_rate_hz']} Hz · {s['samples']} samples @ {s['effective_rate_hz']} Hz",
         border_style="#00E5FF",
     )
     for c in ("Metric", "min", "max", "mean", "std", "range"):
@@ -2760,7 +2960,7 @@ def confirm_stop() -> bool:
 
 def version_info() -> str:
     """Version, the source file actually loaded, and the git commit if available."""
-    here = Path(__file__).resolve().parent
+    here = Path(__file__).resolve().parent.parent
     commit = "unknown (not a git checkout)"
     try:
         head = (here / ".git" / "HEAD").read_text().strip()
@@ -2921,9 +3121,7 @@ def repl(
     # The most recent diagnosis, kept so the operator can continue verification
     # (``/verify`` or "continue verify") without re-running the whole diagnosis.
     last_verification: tuple[DiagnosticState, str, str] | None = None
-    session_started_at = now_iso()
     jev_paused_until = 0.0  # time.monotonic() deadline while Jev is paused after a soft failure
-    console.print(HELP)
 
     def handle_verify() -> None:
         """Continue the most recent diagnosis with another read-only round."""
@@ -2970,6 +3168,12 @@ def repl(
             if line == "/help":
                 console.print(HELP)
                 continue
+            if line == "/doctor":
+                with console.status("Checking ROS environment…"):
+                    rows = doctor(node)
+                print_results("Environment & connectivity", rows)
+                _note_repl_activity(repl_activity, "/doctor → " + "; ".join(f"{k}: {s} {d}" for k, s, d in rows))
+                continue
             if line == "/graph":
                 g = node.inspect_graph()
                 print_graph(g)
@@ -3003,39 +3207,8 @@ def repl(
                 _note_repl_activity(repl_activity, f"/check → system_health {result.get('result')}: {result.get('summary', '')}")
                 continue
             if line == "/healthcheck":
-                with console.status("[bold #00E5FF]Running all health checks…[/bold #00E5FF]"):
-                    results = [
-                        runner.run(test_id)
-                        for test_id in TEST_CATALOG
-                        if test_id != "system_health"  # composite re-runs its sub-tests
-                    ]
-                _sev = {"PASS": 0, "NOT_SUPPORTED": 0, "SKIP": 1, "WARN": 2, "FAIL": 3}
-                _col = {"PASS": "green", "WARN": "yellow", "FAIL": "red", "SKIP": "cyan", "NOT_SUPPORTED": "dim"}
-                table = Table(title="Health Check — all tests", border_style="#00E5FF")
-                table.add_column("Test")
-                table.add_column("Result")
-                table.add_column("Summary", overflow="fold")
-                for r in results:
-                    res = r.get("result", "?")
-                    color = _col.get(res, "white")
-                    table.add_row(r.get("test_id", "?"), f"[{color}]{res}[/{color}]", r.get("summary", ""))
-                console.print(table)
-                applicable = [r for r in results if r.get("result") != "NOT_SUPPORTED"]
-                if applicable:
-                    worst = max(applicable, key=lambda r: _sev.get(r.get("result"), 3))["result"]
-                    overall = "FAIL" if worst == "FAIL" else (
-                        "WARN" if any(x["result"] == "WARN" for x in applicable) else "PASS"
-                    )
-                    fails = sum(1 for x in applicable if x["result"] == "FAIL")
-                    warns = sum(1 for x in applicable if x["result"] == "WARN")
-                    oc = _col.get(overall, "white")
-                    console.print(
-                        f"[bold]Overall[/bold]: [{oc}]{overall}[/{oc}] · "
-                        f"{len(applicable)} applicable · {fails} FAIL · {warns} WARN"
-                    )
-                else:
-                    overall = "PASS"
-                    console.print("[dim]No applicable tests for this robot (all N/A).[/dim]")
+                results = run_healthcheck(runner)
+                overall = summarize_results(results)["overall"]
                 _note_repl_activity(repl_activity, f"/healthcheck → {len(results)} tests; overall {overall}")
                 continue
             if line == "/tests":
@@ -3099,7 +3272,7 @@ def repl(
                     if row["result"] == "NOT_SUPPORTED":
                         color, display = "dim", "N/A"
                     else:
-                        color = {"PASS": "green", "WARN": "yellow", "FAIL": "red", "SKIP": "cyan"}.get(row["result"], "white")
+                        color = RESULT_COLORS.get(row["result"], "white")
                         display = row["result"]
                     t.add_row(
                         str(row["id"]), row["started_at"], row["test_id"],
@@ -3120,17 +3293,12 @@ def repl(
                     continue
                 fmt = "html" if "html" in parts else "md"
                 path = next((x for x in parts if x not in ("md", "html")), None)
-                rows = history_store.full(200)
-                latest = latest_per_test(rows, since=session_started_at)  # this session only
+                latest = history_store.full(session_latest=True)
                 if not latest:
                     console.print("[yellow]No test results from this session yet; run /check or /run first.[/yellow]")
                     continue
                 conclusion = last_verification[1] if last_verification else ""
-                data = build_report_data(
-                    latest, conclusion=conclusion,
-                    meta={"RDCD": node.rdcd.name if node.rdcd else "generic", "Version": VERSION},
-                    host=host_resources(), alerts=analyze_trend(rows),
-                )
+                data = session_report(runner, latest, conclusion)
                 try:
                     out = write_report(data, path, fmt)
                 except (OSError, ValueError) as exc:
@@ -3175,7 +3343,7 @@ def repl(
                 try:
                     n = int(parts[1]) if len(parts) > 1 else 50
                 except ValueError:
-                    console.print("[red]Usage: /timeline \[n][/red]")
+                    console.print(r"[red]Usage: /timeline \[n][/red]")
                     continue
                 print_timeline(node.get_timeline(n))
                 _note_repl_activity(repl_activity, f"/timeline → {n} entries")
@@ -3226,7 +3394,7 @@ def repl(
                         f"({len(draft['capabilities'])} capabilities):[/green]"
                     )
                     console.print_json(json.dumps(draft, ensure_ascii=False, default=str))
-                    console.print("[dim]Save it to rdcd/<id>.yaml and load with /rdcd <id>.[/dim]")
+                    console.print("[dim]Save the mappings as YAML and load with /rdcd path/to/robot.yaml.[/dim]")
                 _note_repl_activity(repl_activity, f"/rdcd-guess → {len(draft['capabilities'])} capabilities")
                 continue
             if line.startswith("/rdcd "):
@@ -3242,6 +3410,9 @@ def repl(
                 node.rdcd = new_rdcd
                 runner.rdcd = new_rdcd
                 gate.rdcd = new_rdcd
+                last_verification = None
+                repl_activity.clear()
+                chat_history = [{"role": "system", "content": SYSTEM_PROMPT}]
                 node._ensure_common_subscriptions()
                 if new_rdcd is None:
                     console.print("[green]RDCD cleared — generic mode.[/green]")
@@ -3424,7 +3595,14 @@ def resolve_rdcd(arg: str) -> Rdcd | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="RoboDiag ROS 2 Diagnostic Harness")
+    parser = argparse.ArgumentParser(description="RoboDiag ROS 2 Diagnostic Harness", allow_abbrev=False)
+    parser.add_argument("--version", action="version", version=f"RoboDiag {VERSION}")
+    parser.add_argument("--healthcheck", action="store_true", help="run individual read-only checks once and exit")
+    parser.add_argument("--json", action="store_true", help="emit a JSON health report on stdout")
+    parser.add_argument("--report", choices=("md", "html"), help="export --healthcheck results")
+    parser.add_argument("--report-path", help="output path for --report")
+    parser.add_argument("--no-banner", action="store_true", help="skip the startup animation and title")
+    parser.add_argument("--device-id", help="stable identifier for one physical robot (ROBODIAG_DEVICE_ID)")
     parser.add_argument("--controller-manager", default="/controller_manager", help="controller_manager node namespace")
     parser.add_argument("--cmd-vel-topic", default="/cmd_vel", help="fallback software-stop Twist topic")
     parser.add_argument("--estop-service", default="", help="optional std_srvs/Trigger E-stop service")
@@ -3449,33 +3627,50 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jev-api-key", default="", help="Jev API key; overrides JEV_API_KEY/TYPESAFE_API_KEY (visible in `ps`/shell history)")
     parser.add_argument("--jev-api-key-file", default="", help="read the Jev API key from a file (safer than --jev-api-key)")
     args, ros_unknown = parser.parse_known_args(argv)
+    if (args.json or args.report) and not args.healthcheck:
+        parser.error("--json and --report require --healthcheck")
+    if args.report_path and not args.report:
+        parser.error("--report-path requires --report")
+    if args.report_path and Path(args.report_path).suffix.lower() in (".md", ".markdown", ".html", ".htm"):
+        if (args.report == "md") != args.report_path.lower().endswith((".md", ".markdown")):
+            parser.error("--report-path extension conflicts with --report")
+    if ros_unknown and ros_unknown[0] != "--ros-args":
+        parser.error("unrecognized arguments: " + " ".join(ros_unknown))
+    args.json_output = sys.stdout
+    try:
+        with redirect_stdout(sys.stderr) if args.json else nullcontext():
+            return _start(args, ros_unknown)
+    except Exception as exc:
+        if not args.healthcheck and not isinstance(exc, (RdcdError, OSError, ValueError)):
+            raise
+        if args.json:
+            print(json.dumps({"error": str(exc)}))
+        print(f"robodiag: {exc}", file=sys.stderr)
+        return 2
+
+
+def _start(args: argparse.Namespace, ros_unknown: list[str]) -> int:
 
     # Some desktop proxy setups export ALL_PROXY=socks://... which httpx (the
     # OpenAI SDK transport) rejects before any request is sent. Normalise it
     # once here so both the LLM and Jev clients can use the environment.
-    for name, old, new in normalize_proxy_env():
-        console.print(
-            f"[dim]Normalised {name}={old!r} to {new!r} (httpx does not accept the 'socks' scheme).[/dim]"
-        )
-
-    try:
-        rdcd = resolve_rdcd(args.rdcd)
-    except RdcdError as exc:
-        print(f"robodiag: {exc}", file=sys.stderr)
-        return 2
+    if not args.healthcheck:
+        for name, _, _ in normalize_proxy_env():
+            console.print(f"[dim]Normalised {name} proxy scheme to socks5.[/dim]")
+    rdcd = resolve_rdcd(args.rdcd)
 
     applied_profile: dict[str, str] | None = None
     if args.profile:
-        try:
-            applied_profile = apply_profile(args.profile)
-        except (FileNotFoundError, ValueError) as exc:
-            print(f"robodiag: {exc}", file=sys.stderr)
-            return 2
+        applied_profile = apply_profile(args.profile)
         os.environ["ROBODIAG_PROFILE"] = args.profile
     args.db = args.db or os.environ.get("ROBODIAG_DB", "~/.robodiag_ros2.db")
+    args.device_id = (args.device_id or os.environ.get("ROBODIAG_DEVICE_ID", "")).strip()
+    rate_thresholds()
 
-    play_banner()
-    if applied_profile is not None:
+    no_banner = os.environ.get("ROBODIAG_NO_BANNER", "").strip().lower() in ("1", "true", "yes", "on")
+    if not (args.healthcheck or args.no_banner or no_banner):
+        play_banner()
+    if not args.healthcheck and applied_profile is not None:
         console.print(f"[dim]Profile {escape(args.profile)}: {len(applied_profile)} threshold(s) applied.[/dim]")
 
     # Pass ROS-specific args through to rclpy; our own args were already parsed.
@@ -3495,11 +3690,27 @@ def main(argv: list[str] | None = None) -> int:
     spin_thread = threading.Thread(target=executor.spin, name="robodiag-rclpy", daemon=True)
     spin_thread.start()
 
+    try:
+        return _run_session(args, node, rdcd)
+    finally:
+        try:
+            executor.shutdown(timeout_sec=1.0)
+        finally:
+            executor.remove_node(node)
+            node.destroy_node()
+            if rclpy.ok():
+                rclpy.shutdown()
+            spin_thread.join(timeout=1.0)
+
+
+def _run_session(args: argparse.Namespace, node: HarnessNode, rdcd: Rdcd | None) -> int:
     # Allow DDS discovery and first common telemetry samples to arrive.
     time.sleep(0.8)
     node._ensure_common_subscriptions()
 
-    history_store = HistoryStore(Path(args.db))
+    if not args.device_id:
+        args.device_id = f"domain-{node.context.get_domain_id()}"
+    history_store = HistoryStore(Path(args.db), device_id=args.device_id)
     baseline_store = BaselineStore(Path(args.db))
     # Discover third-party deterministic tests declared via ``robodiag.tests``
     # entry points before building the runner (they extend TEST_CATALOG).
@@ -3522,6 +3733,8 @@ def main(argv: list[str] | None = None) -> int:
         rdcd=rdcd,
         baseline=baseline_store,
     )
+    if args.healthcheck:
+        return run_batch(runner, args)
     runtime = AgentRuntime(node, runner, history_store, gate)
 
     cli_api_key = args.api_key
@@ -3565,48 +3778,12 @@ def main(argv: list[str] | None = None) -> int:
         model_override=args.jev_model or None,
     )
 
-    graph = node.inspect_graph()
-    console.print(
-        f"  ✅ ROS graph: [bold]{graph['summary']['nodes']}[/bold] nodes · "
-        f"[bold]{graph['summary']['topics']}[/bold] topics · "
-        f"[bold]{graph['summary']['services']}[/bold] services"
+    print_startup(
+        node.inspect_graph()["summary"], args, model if llm_client else None,
+        _request_model if request_router else None, _jev_model if jev_router else None, rdcd,
     )
-    console.print(f"  🎮 software stop topic: [bold]{args.cmd_vel_topic}[/bold]")
-    if args.estop_service:
-        console.print(f"  🛑 Trigger E-stop service: [bold]{args.estop_service}[/bold]")
-    console.print(
-        f"  🤖 Agent: [bold]{model}[/bold]"
-        if llm_client
-        else "  🤖 Agent: [yellow]disabled (LLM_API_KEY/OPENAI_API_KEY not found)[/yellow]"
-    )
-    if request_router:
-        console.print(
-            f"  🧠 Jev request router: [bold #00E5FF]{_request_model}[/bold #00E5FF] (QUERY/DIAGNOSIS/ACTION/CHAT)"
-        )
-        console.print(
-            f"  🧠 Jev diagnostic router: [bold #00E5FF]{_jev_model}[/bold #00E5FF] (next-tool routing)"
-        )
-    else:
-        console.print(
-            "  🧠 Jev router: [yellow]disabled (JEV_API_KEY not found) — falling back to LLM function calling[/yellow]"
-        )
-    console.print(f"  🗃  History DB: [dim]{Path(args.db).expanduser()}[/dim]\n")
 
-    try:
-        repl(node, runner, history_store, gate, runtime, llm_client, model, jev_router, request_router)
-    finally:
-        try:
-            executor.shutdown(timeout_sec=1.0)
-        except Exception:
-            pass
-        try:
-            executor.remove_node(node)
-        except Exception:
-            pass
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-        spin_thread.join(timeout=1.0)
+    repl(node, runner, history_store, gate, runtime, llm_client, model, jev_router, request_router)
 
     return 0
 

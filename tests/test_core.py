@@ -13,8 +13,7 @@ Only ``robodiag_core`` and ``robodiag_jev`` are imported — neither touches
 rclpy, rich, or any AI client.
 
 Usage:
-    python3 -m unittest test_core        # or:  python3 test_core.py
-    pytest test_core.py                  # also works
+    python3 -m pytest tests/test_core.py
 """
 
 from __future__ import annotations
@@ -90,6 +89,9 @@ class FakeHealthyNode:
             "last": {"_joints": {"lf1": {"position": 0.1}}},
         }
 
+    def sample_topics(self, topics, duration_s, rate_hz):
+        return [(self.sample_topic(t), []) for t in topics]
+
     def inspect_ros2_control(self):
         return {"available": False, "error": "not available"}
 
@@ -153,6 +155,7 @@ class TestPureHelpers(unittest.TestCase):
             "topic": "/odom",
             "samples": 24,
             "effective_rate_hz": 4.8,
+            "received_rate_hz": 500.0,
             "statistics": {
                 "pose.covariance[0]": {"min": 1.0, "max": 9.0, "mean": 5.0, "std": 2.0, "range": 8.0},
                 "pose.covariance[1]": {"min": 0.0, "max": 0.0, "mean": 0.0, "std": 0.0, "range": 0.0},
@@ -161,6 +164,7 @@ class TestPureHelpers(unittest.TestCase):
         summary = core.sample_activity_summary(result)
         self.assertIn("/odom", summary)
         self.assertIn("24 samples @ 4.8 Hz", summary)
+        self.assertIn("received 500.0 Hz", summary)
         self.assertIn("pose.covariance[0]", summary)
         self.assertNotIn("pose.covariance[1]", summary)  # constant zero is not "variable"
         failed = core.sample_activity_summary({"ok": False, "topic": "/odom", "error": "timeout"})
@@ -440,40 +444,21 @@ class FakeSensorNode:
         return self.by_topic.get(topic, {"ok": False, "error": "no samples"})
 
 
-def _flat_stat(max_val: float) -> dict:
-    return {"min": 0.0, "max": max_val, "mean": 0.0, "std": 0.0, "range": max_val}
+    def sample_topics(self, topics, duration_s, rate_hz):
+        results = []
+        for topic in topics:
+            sample = self.sample_topic(topic)
+            frames = [(i / 10, sample["last"]) for i in range(10)] if sample["ok"] else []
+            results.append((sample, sample.get("frames", frames)))
+        return results
 
 
 def _cmd_sample(linear_x_max: float = 0.0) -> dict:
-    return {
-        "ok": True,
-        "samples": 20,
-        "effective_rate_hz": 20.0,
-        "statistics": {
-            "linear.x": _flat_stat(linear_x_max),
-            "linear.y": _flat_stat(0.0),
-            "linear.z": _flat_stat(0.0),
-            "angular.x": _flat_stat(0.0),
-            "angular.y": _flat_stat(0.0),
-            "angular.z": _flat_stat(0.0),
-        },
-    }
+    return {"ok": True, "last": {"linear": {"x": linear_x_max}, "angular": {"z": 0.0}}}
 
 
 def _odom_motion_sample(linear_x_max: float = 0.0) -> dict:
-    return {
-        "ok": True,
-        "samples": 20,
-        "effective_rate_hz": 20.0,
-        "statistics": {
-            "twist.twist.linear.x": _flat_stat(linear_x_max),
-            "twist.twist.linear.y": _flat_stat(0.0),
-            "twist.twist.linear.z": _flat_stat(0.0),
-            "twist.twist.angular.x": _flat_stat(0.0),
-            "twist.twist.angular.y": _flat_stat(0.0),
-            "twist.twist.angular.z": _flat_stat(0.0),
-        },
-    }
+    return {"ok": True, "last": {"twist": {"twist": _cmd_sample(linear_x_max)["last"]}}}
 
 
 class TestBaselineStore(unittest.TestCase):
@@ -528,6 +513,17 @@ class TestBaselineHealth(unittest.TestCase):
         return core.TestRunner(
             node, core.HistoryStore(Path(d.name) / "h.db"), baseline=baseline
         )
+
+    def test_received_rate_is_independent_of_old_sampling_baseline(self):
+        with tempfile.TemporaryDirectory() as d:
+            baseline = core.BaselineStore(Path(d) / "b.db")
+            for _ in range(6):
+                baseline.observe("generic:joint_states.rate_hz", 10.0)
+            sample = dict(self._joint_sample(1.0), received_rate_hz=500.0)
+            runner = self._runner(FakeSensorNode(**{"/joint_states": sample}), baseline)
+            self.assertEqual(runner.run("joint_states_health")["result"], "PASS")
+            self.assertEqual(runner.run("baseline_health")["result"], "SKIP")
+            self.assertEqual(baseline.compare("generic:joint_states.received_rate_hz", 500)["mean"], 500)
 
     def test_not_configured_skips(self):
         node = FakeSensorNode(**{"/joint_states": self._joint_sample(30.0)})
@@ -720,6 +716,28 @@ class TestOdometryVsImu(unittest.TestCase):
         node = FakeSensorNode(**{"/odom": self._odom(), "/imu/data": self._imu()})
         self.assertEqual(self._runner(node).run("odometry_vs_imu")["result"], "PASS")
 
+    def test_disjoint_header_times_skip_even_with_simultaneous_arrival(self):
+        odom, imu = self._odom(), self._imu(30)
+        for sample, sec in ((odom, 10), (imu, 15)):
+            sample["frames"] = [(i / 10, dict(sample["last"], header={"stamp": {"sec": sec, "nanosec": i * 100000000}}))
+                                for i in range(5)]
+        node = FakeSensorNode(**{"/odom": odom, "/imu/data": imu})
+        self.assertEqual(self._runner(node).run("odometry_vs_imu")["result"], "SKIP")
+
+    def test_unmatched_trailing_imu_is_not_compared(self):
+        imu = self._imu(30)
+        imu["frames"] = [(0.0, self._imu()["last"]), (0.1, self._imu()["last"]), (1.4, imu["last"])]
+        node = FakeSensorNode(**{"/odom": self._odom(), "/imu/data": imu})
+        self.assertEqual(self._runner(node).run("odometry_vs_imu")["result"], "PASS")
+
+    def test_header_matches_despite_different_receipt_times(self):
+        odom, imu = self._odom(), self._imu()
+        for sample, offset in ((odom, 0), (imu, 0.6)):
+            sample["frames"] = [(offset + i / 10, dict(sample["last"], header={"stamp": {"sec": 1, "nanosec": i * 100000000}}))
+                                for i in range(3)]
+        node = FakeSensorNode(**{"/odom": odom, "/imu/data": imu})
+        self.assertEqual(self._runner(node).run("odometry_vs_imu")["result"], "PASS")
+
     def test_roll_mismatch_warns(self):
         node = FakeSensorNode(**{"/odom": self._odom(0.0), "/imu/data": self._imu(10.0)})
         self.assertEqual(self._runner(node).run("odometry_vs_imu")["result"], "WARN")
@@ -763,6 +781,37 @@ class TestCmdVelVsMotion(unittest.TestCase):
 
     def test_at_rest_passes(self):
         self.assertEqual(self._run(0.0, 0.0)["result"], "PASS")
+
+    def test_silent_command_requires_motion_evidence(self):
+        for odom, expected in [(_odom_motion_sample(0.5), "WARN"), (_odom_motion_sample(), "PASS"),
+                               ({"ok": False}, "SKIP"), ({"ok": True, "last": {}}, "SKIP")]:
+            with self.subTest(odom=odom):
+                node = FakeSensorNode(**{"/odom": odom})
+                self.assertEqual(self._runner(node).run("cmd_vel_vs_motion")["result"], expected)
+
+    def test_zero_command_does_not_imply_rest(self):
+        self.assertEqual(self._run(0.0, -0.4)["result"], "WARN")
+
+    def test_motion_between_zero_commands_is_not_ignored(self):
+        cmd = _cmd_sample()
+        cmd["frames"] = [(0, cmd["last"]), (0.3, cmd["last"])]
+        odom = _odom_motion_sample()
+        odom["frames"] = [(0, odom["last"]), (0.15, _odom_motion_sample(0.4)["last"]), (0.3, odom["last"])]
+        node = FakeSensorNode(**{"/cmd_vel": cmd, "/odom": odom})
+        self.assertEqual(self._runner(node).run("cmd_vel_vs_motion")["result"], "WARN")
+
+    def test_gaps_in_commands_do_not_prove_sustained_stall(self):
+        cmd = _cmd_sample(0.5)
+        cmd["frames"] = [(t, cmd["last"]) for t in (0, 0.1, 0.7, 0.8)]
+        node = FakeSensorNode(**{"/cmd_vel": cmd, "/odom": _odom_motion_sample()})
+        self.assertEqual(self._runner(node).run("cmd_vel_vs_motion")["result"], "SKIP")
+
+    def test_unmatched_or_brief_commands_do_not_prove_stall(self):
+        for start in (0, 2):
+            cmd = _cmd_sample(0.5)
+            cmd["frames"] = [(start + i / 10, cmd["last"]) for i in range(3)]
+            node = FakeSensorNode(**{"/cmd_vel": cmd, "/odom": _odom_motion_sample()})
+            self.assertEqual(self._runner(node).run("cmd_vel_vs_motion")["result"], "SKIP")
 
     def test_command_without_motion_fails(self):
         self.assertEqual(self._run(0.5, 0.0)["result"], "FAIL")
@@ -988,12 +1037,34 @@ class TestQyroTypeAwareTests(unittest.TestCase):
 
     def _run(self, test_id, node):
         from robodiag_rdcd import load_rdcd
-        rdcd = load_rdcd(str(Path(__file__).resolve().parent / "rdcd" / "qyro_q1.yaml"))
+        rdcd = load_rdcd(Path(core.__file__).parent / "rdcd" / "qyro_q1.yaml")
         # NOTE: runner.run() must stay inside the tempdir block — HistoryStore
         # opens SQLite lazily, so running after the block would hit a deleted path.
         with tempfile.TemporaryDirectory() as d:
             runner = core.TestRunner(node, core.HistoryStore(Path(d) / "h.db"), rdcd=rdcd)
             return runner.run(test_id)
+
+    def test_expected_rate_uses_receipts_not_retained_samples(self):
+        for hz, expected in [(20, "FAIL"), (249, "FAIL"), (250, "WARN"), (399, "WARN"), (400, "PASS"), (500, "PASS")]:
+            with self.subTest(hz=hz):
+                node = mock.Mock()
+                node.sample_topic.return_value = {
+                    "ok": True, "samples": 25, "effective_rate_hz": 10, "received_rate_hz": hz,
+                    "type": "aimdk_msgs/msg/JointStateArray",
+                    "last": {"joints": [{"name": "knee", "position": 0.5}]},
+                }
+                result = self._run("joint_states_health", node)
+                self.assertEqual(result["result"], expected, result["summary"])
+                self.assertEqual(result["evidence"][0]["value"]["received_ratio"], hz / 500)
+
+    def test_rate_profile_overrides_and_validation(self):
+        node = mock.Mock()
+        node.sample_topic.return_value = dict(ok=True, samples=10, received_rate_hz=200, last={"_joints": {"a": {"position": 0}}})
+        with mock.patch.dict("os.environ", ROBODIAG_RATE_FAIL_RATIO="0.2", ROBODIAG_RATE_WARN_RATIO="0.4"):
+            self.assertEqual(self._run("joint_states_health", node)["result"], "PASS")
+        with mock.patch.dict("os.environ", ROBODIAG_RATE_FAIL_RATIO="0.9", ROBODIAG_RATE_WARN_RATIO="0.6"):
+            with self.assertRaises(ValueError):
+                core.rate_thresholds()
 
     def test_joint_states_health_parses_joint_state_array(self):
         node = mock.Mock()

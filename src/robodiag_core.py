@@ -23,6 +23,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import uuid
 from array import array
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ from typing import Any
 
 from robodiag_jev import Evidence, QueryCapability, TestResult
 from robodiag_rdcd import MISSING, TYPE_MISMATCH, Rdcd, capability_status
+from robodiag_report import SEVERITY, format_coverage, summarize_results
 
 # DiagnosticStatus.level is a `byte` field; on ROS 2 Humble the class constants
 # are `bytes` (b'\x00'..b'\x03'), so use plain ints internally.
@@ -61,6 +63,8 @@ ODOM_IMU_ANGULAR_FAIL_RAD_S = 0.20
 CMD_VS_MOTION_CMD_THRESHOLD = 0.02     # m/s — below this a command counts as "at rest"
 CMD_VS_MOTION_MOTION_THRESHOLD = 0.01  # m/s — below this odometry counts as "not moving"
 CMD_VS_MOTION_RESPONSE_RATIO = 0.30    # observed/commanded below this → slip/stall warning
+MAX_PAIR_SKEW_S = 0.1
+STALL_DURATION_S = 0.5
 
 # Baseline drift thresholds, in standard deviations from the rolling mean.
 BASELINE_MIN_SAMPLES = 5
@@ -613,6 +617,18 @@ def is_constant_zero(v: dict[str, Any]) -> bool:
     return True
 
 
+def _received_rate(sample: dict[str, Any]) -> float:
+    return float(sample.get("received_rate_hz", sample.get("effective_rate_hz")) or 0.0)
+
+
+def rate_thresholds() -> tuple[float, float]:
+    fail = float(os.environ.get("ROBODIAG_RATE_FAIL_RATIO", "0.5"))
+    warn = float(os.environ.get("ROBODIAG_RATE_WARN_RATIO", "0.8"))
+    if not 0 < fail <= warn <= 1:
+        raise ValueError("Expected 0 < ROBODIAG_RATE_FAIL_RATIO <= ROBODIAG_RATE_WARN_RATIO <= 1")
+    return fail, warn
+
+
 def sample_activity_summary(result: dict[str, Any]) -> str:
     """One-line /sample recap for the AI context, with a few varying fields.
 
@@ -627,6 +643,8 @@ def sample_activity_summary(result: dict[str, Any]) -> str:
         f"/sample {topic} → {result.get('samples')} samples @ "
         f"{result.get('effective_rate_hz')} Hz"
     )
+    if "received_rate_hz" in result:
+        base += f" (received {result['received_rate_hz']} Hz)"
     stats = result.get("statistics", {}) or {}
     varying = []
     for path, v in stats.items():
@@ -686,13 +704,17 @@ def _result_ok(result: str) -> bool:
 # SQLite history
 # ──────────────────────────────────────────────────────────────────────────────
 class HistoryStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, robot_id: str = "generic", device_id: str = ""):
         self.path = path.expanduser()
+        self.robot_id = robot_id
+        self.device_id = device_id
+        self.session_id = uuid.uuid4().hex
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         con = self._connect()
         try:
             with con:
+                con.execute("BEGIN IMMEDIATE")
                 con.execute(
                     """
                     CREATE TABLE IF NOT EXISTS test_history (
@@ -706,8 +728,26 @@ class HistoryStore:
                     )
                     """
                 )
+                # Pre-0.5 rows have no trustworthy identity. Preserve them with NULL scope.
+                columns = {r[1] for r in con.execute("PRAGMA table_info(test_history)")}
+                for column in ("robot_id", "device_id", "session_id"):
+                    if column not in columns:
+                        con.execute(f"ALTER TABLE test_history ADD COLUMN {column} TEXT")
+                con.execute("CREATE INDEX IF NOT EXISTS history_scope ON test_history(robot_id, device_id, id)")
+                con.execute("CREATE INDEX IF NOT EXISTS history_session ON test_history(session_id, test_id, id)")
         finally:
             con.close()
+
+    def switch_robot(self, robot_id: str) -> None:
+        if robot_id != self.robot_id:
+            self.robot_id = robot_id
+            self.session_id = uuid.uuid4().hex
+
+    @property
+    def scope(self) -> str:
+        if not self.device_id and ":" not in self.robot_id:
+            return self.robot_id
+        return json.dumps([self.robot_id, self.device_id], separators=(",", ":"))
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(str(self.path), timeout=3.0)
@@ -719,8 +759,8 @@ class HistoryStore:
                 with con:
                     con.execute(
                         """INSERT INTO test_history
-                           (started_at, test_id, result, summary, duration_ms, payload)
-                           VALUES (?, ?, ?, ?, ?, ?)""",
+                           (started_at, test_id, result, summary, duration_ms, payload, robot_id, device_id, session_id)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             result.started_at,
                             result.test_id,
@@ -728,21 +768,28 @@ class HistoryStore:
                             result.summary,
                             result.duration_ms,
                             json.dumps(result.as_dict(), ensure_ascii=False, default=str),
+                            self.robot_id, self.device_id, self.session_id,
                         ),
                     )
             finally:
                 con.close()
 
-    def full(self, limit: int = 200) -> list[dict[str, Any]]:
+    def full(self, limit: int = 200, *, session_latest: bool = False) -> list[dict[str, Any]]:
         """Most recent runs (oldest first) including the stored evidence payload."""
         limit = max(1, min(int(limit), 2000))
         with self._lock:
             con = self._connect()
             try:
                 with con:
-                    rows = con.execute(
-                        "SELECT id, started_at, test_id, result, summary, duration_ms, payload "
-                        "FROM test_history ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+                    sql = ("SELECT id, started_at, test_id, result, summary, duration_ms, payload, session_id "
+                           "FROM test_history WHERE robot_id=? AND device_id=? ")
+                    params = (self.robot_id, self.device_id)
+                    if session_latest:
+                        rows = con.execute(
+                            sql + "AND id IN (SELECT MAX(id) FROM test_history WHERE session_id=? GROUP BY test_id) ORDER BY id DESC",
+                            (*params, self.session_id)).fetchall()
+                    else:
+                        rows = con.execute(sql + "ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
             finally:
                 con.close()
         out = []
@@ -752,7 +799,8 @@ class HistoryStore:
             except ValueError:
                 payload = {}
             out.append({"id": row[0], "started_at": row[1], "test_id": row[2], "result": row[3],
-                        "summary": row[4], "duration_ms": row[5], "evidence": payload.get("evidence", [])})
+                        "summary": row[4], "duration_ms": row[5], "evidence": payload.get("evidence", []),
+                        "robot_id": self.robot_id, "device_id": self.device_id, "session_id": row[7]})
         return out
 
     def recent(self, limit: int = 10) -> list[dict[str, Any]]:
@@ -763,8 +811,8 @@ class HistoryStore:
                 with con:
                     rows = con.execute(
                         """SELECT id, started_at, test_id, result, summary, duration_ms
-                           FROM test_history ORDER BY id DESC LIMIT ?""",
-                        (limit,),
+                           FROM test_history WHERE robot_id=? AND device_id=? ORDER BY id DESC LIMIT ?""",
+                        (self.robot_id, self.device_id, limit),
                     ).fetchall()
             finally:
                 con.close()
@@ -794,6 +842,7 @@ class BaselineStore:
     """
 
     def __init__(self, path: Path):
+        self.prefix = ""
         self.path = path.expanduser()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -916,7 +965,7 @@ class BaselineStore:
             try:
                 rows = con.execute(
                     "SELECT metric, n, mean, m2, min, max, updated_at "
-                    "FROM baseline_metrics ORDER BY updated_at DESC"
+                    "FROM baseline_metrics WHERE instr(metric, ?) = 1 ORDER BY updated_at DESC", (self.prefix,)
                 ).fetchall()
             finally:
                 con.close()
@@ -927,7 +976,7 @@ class BaselineStore:
             con = self._connect()
             try:
                 with con:
-                    con.execute("DELETE FROM baseline_metrics")
+                    con.execute("DELETE FROM baseline_metrics WHERE instr(metric, ?) = 1", (self.prefix,))
             finally:
                 con.close()
 
@@ -1123,6 +1172,55 @@ TEST_CATALOG = {
 }
 
 
+Frame = tuple[float, dict[str, Any]]
+
+
+def _stamp(msg: dict[str, Any]) -> float:
+    stamp = (msg.get("header") or {}).get("stamp") or {}
+    return stamp.get("sec", 0) + stamp.get("nanosec", 0) / 1e9
+
+
+def _align(left: list[Frame], right: list[Frame]) -> tuple[str, list[tuple[Frame, Frame]]]:
+    # Never compare a ROS timestamp to a monotonic receipt time (e.g. unstamped Twist).
+    use_header = all(any(_stamp(m) > 0 for _, m in stream) for stream in (left, right))
+
+    def timed(stream: list[Frame]) -> list[Frame]:
+        if not use_header:
+            return stream
+        stamped = {_stamp(m): m for _, m in stream}
+        return sorted((t, m) for t, m in stamped.items() if t > 0)
+
+    source = timed(left)
+    other = timed(right)
+    pairs = []
+    i = 0
+    for j, frame in enumerate(source):
+        t = frame[0]
+        while i + 1 < len(other) and abs(other[i + 1][0] - t) < abs(other[i][0] - t):
+            i += 1
+        if i == len(other):
+            break
+        skew = abs(other[i][0] - t)
+        if j + 1 < len(source) and abs(other[i][0] - source[j + 1][0]) < skew:
+            continue
+        if skew <= MAX_PAIR_SKEW_S:
+            pairs.append((frame, other[i]))
+            i += 1
+    return "header" if use_header else "receipt", pairs
+
+
+def _speeds(msg: dict[str, Any], type_name: str = "") -> tuple[float, float] | None:
+    twist = msg.get("twist", msg)
+    twist = normalize_twist_sample(type_name, twist.get("twist", twist))
+    peaks = []
+    for field in ("linear", "angular"):
+        axes = [_finite(v) for v in twist[field].values()]
+        if not axes or None in axes:
+            return None
+        peaks.append(max(abs(v) for v in axes))
+    return peaks[0], peaks[1]
+
+
 class TestRunner:
     def __init__(
         self,
@@ -1139,12 +1237,23 @@ class TestRunner:
         self.max_diag_age_s = max_diag_age_s
         self.max_battery_age_s = max_battery_age_s
         self.min_battery_pct = min_battery_pct
-        self.rdcd = rdcd
         self.baseline = baseline
+        self.rdcd = rdcd
+
+    @property
+    def rdcd(self) -> Rdcd | None:
+        return self._rdcd
+
+    @rdcd.setter
+    def rdcd(self, value: Rdcd | None) -> None:
+        self._rdcd = value
+        self.history.switch_robot(value.robot_id if value else "generic")
+        if self.baseline is not None:
+            self.baseline.prefix = self.history.scope + ":"
 
     @staticmethod
     def _severity(result: str) -> int:
-        return {"PASS": 0, "NOT_SUPPORTED": 0, "SKIP": 1, "WARN": 2, "FAIL": 3}.get(result, 3)
+        return SEVERITY.get(result, 3)
 
     def _requires(self, test_id: str) -> str | list[str] | None:
         return TEST_CATALOG[test_id].get("requires")
@@ -1202,6 +1311,7 @@ class TestRunner:
 
         started_iso = now_iso()
         started = time.monotonic()
+        execution_error = False
         try:
             # Plugin tests registered at runtime take precedence over built-in
             # ``_test_<id>`` methods, so third parties can add checks without
@@ -1212,6 +1322,7 @@ class TestRunner:
                 method = getattr(self, f"_test_{test_id}")
                 result, summary, evidence = method()
         except Exception as exc:  # noqa: BLE001
+            execution_error = True
             result, summary, evidence = (
                 "FAIL",
                 f"test exception: {type(exc).__name__}: {exc}",
@@ -1230,7 +1341,21 @@ class TestRunner:
         # ok means "the test executed and produced a result", not "the test
         # passed". A FAIL is the most important kind of evidence, so it must
         # not be treated as a failed tool call downstream.
-        return {"ok": True, **tr.as_dict()}
+        return {"ok": not execution_error, **tr.as_dict()}
+
+    def _rate_check(self, capability: str, sample: dict[str, Any], minimum: float = 0) -> tuple[str, str]:
+        spec = self.rdcd.get(capability) if self.rdcd else None
+        expected = spec.expected_rate_hz if spec else None
+        rate = _received_rate(sample)
+        if expected is None:
+            if rate < minimum:
+                return "WARN", f"receive rate {rate:.1f} Hz below {minimum:g} Hz"
+            return "PASS", ""
+        fail, warn = rate_thresholds()
+        ratio = rate / expected
+        sample.update(expected_rate_hz=expected, received_ratio=ratio, fail_ratio=fail, warn_ratio=warn)
+        status = "FAIL" if ratio < fail else "WARN" if ratio < warn else "PASS"
+        return status, f"{capability}: received {rate:g} Hz of {expected:g} Hz expected ({ratio:.1%})"
 
     def _test_graph_health(self) -> tuple[str, str, list[dict[str, Any]]]:
         g = self.node.inspect_graph()
@@ -1328,13 +1453,15 @@ class TestRunner:
     def _test_joint_states_health(self) -> tuple[str, str, list[dict[str, Any]]]:
         topic = self._capability_topic("joint_states", "/joint_states")
         s = self.node.sample_topic(topic, duration_s=2.5, rate_hz=10.0)
+        status, detail = self._rate_check("joint_states", s, 2.0)
         evidence = [asdict(Evidence(topic, "sample", s, now_iso()))]
         if not s.get("ok"):
             return "FAIL", s.get("error", "joint state sampling failed"), evidence
+        if status != "PASS":
+            return status, detail, evidence
         if s["samples"] < 3:
             return "WARN", f"Only {s['samples']} joint-state samples were received.", evidence
-        if s["effective_rate_hz"] < 2.0:
-            return "WARN", f"Joint-state effective sample rate is low ({s['effective_rate_hz']} Hz).", evidence
+        rate = _received_rate(s)
 
         # Look for non-finite or missing position data in the latest sample.
         # normalize_joint_sample handles both sensor_msgs/JointState and the
@@ -1346,7 +1473,7 @@ class TestRunner:
         missing = [name for name, val in joints.items() if val.get("position") is None]
         if missing:
             return "WARN", f"{len(missing)} joints have no position value.", evidence
-        return "PASS", f"Joint-state stream healthy for {len(joints)} named joints.", evidence
+        return "PASS", f"Joint-state stream healthy for {len(joints)} named joints ({rate:.1f} Hz received).", evidence
 
     def _test_ros2_control_health(self) -> tuple[str, str, list[dict[str, Any]]]:
         c = self.node.inspect_ros2_control()
@@ -1375,11 +1502,14 @@ class TestRunner:
         topic = self._capability_topic("imu", "/imu/data")
         declared = self.rdcd is not None
         s = self.node.sample_topic(topic, duration_s=2.0, rate_hz=20.0)
+        status, detail = self._rate_check("imu", s, IMU_MIN_RATE_HZ)
         evidence = [asdict(Evidence(topic, "sample", s, now_iso()))]
         if not s.get("ok"):
             if declared:
                 return "FAIL", f"Declared IMU stream unavailable: {s.get('error')}", evidence
             return "SKIP", f"No IMU stream discovered ({s.get('error')}); skipped.", evidence
+        if status == "FAIL":
+            return status, detail, evidence
 
         last = s.get("last", {}) if isinstance(s.get("last"), dict) else {}
         orient = last.get("orientation") or {}
@@ -1414,7 +1544,7 @@ class TestRunner:
         accel_mag = math.sqrt(ax * ax + ay * ay + az * az)
 
         cov_ok = _covariance_meaningful(last.get("orientation_covariance"))
-        rate = float(s.get("effective_rate_hz", 0.0) or 0.0)
+        rate = _received_rate(s)
 
         if quat_dev > 3.0 * IMU_QUATERNION_TOLERANCE:
             return "FAIL", f"IMU quaternion is degenerate (norm={qnorm:.3f}).", evidence
@@ -1426,8 +1556,8 @@ class TestRunner:
             problems.append(f"linear acceleration magnitude {accel_mag:.1f} m/s² outside [{IMU_ACCEL_G_MIN}, {IMU_ACCEL_G_MAX}]")
         if not cov_ok:
             problems.append("orientation covariance is unpopulated (all zero/absent)")
-        if rate < IMU_MIN_RATE_HZ:
-            problems.append(f"effective publish rate {rate:.1f} Hz below {IMU_MIN_RATE_HZ} Hz")
+        if status == "WARN":
+            problems.append(detail)
 
         if problems:
             return "WARN", "; ".join(problems) + ".", evidence
@@ -1437,11 +1567,14 @@ class TestRunner:
         topic = self._capability_topic("odometry", "/odom")
         declared = self.rdcd is not None
         s = self.node.sample_topic(topic, duration_s=2.0, rate_hz=20.0)
+        status, detail = self._rate_check("odometry", s, ODOM_MIN_RATE_HZ)
         evidence = [asdict(Evidence(topic, "sample", s, now_iso()))]
         if not s.get("ok"):
             if declared:
                 return "FAIL", f"Declared odometry stream unavailable: {s.get('error')}", evidence
             return "SKIP", f"No odometry stream discovered ({s.get('error')}); skipped.", evidence
+        if status == "FAIL":
+            return status, detail, evidence
 
         last = s.get("last", {}) if isinstance(s.get("last"), dict) else {}
         pose = last.get("pose") or {}
@@ -1479,7 +1612,7 @@ class TestRunner:
         qnorm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
         quat_dev = abs(qnorm - 1.0)
         pose_cov_ok = _covariance_meaningful(pose.get("covariance"))
-        rate = float(s.get("effective_rate_hz", 0.0) or 0.0)
+        rate = _received_rate(s)
 
         if quat_dev > 3.0 * IMU_QUATERNION_TOLERANCE:
             return "FAIL", f"Odometry orientation quaternion is degenerate (norm={qnorm:.3f}).", evidence
@@ -1489,8 +1622,8 @@ class TestRunner:
             problems.append(f"orientation quaternion norm deviates from 1 (norm={qnorm:.3f})")
         if not pose_cov_ok:
             problems.append("pose covariance is unpopulated (all zero/absent)")
-        if rate < ODOM_MIN_RATE_HZ:
-            problems.append(f"effective publish rate {rate:.1f} Hz below {ODOM_MIN_RATE_HZ} Hz")
+        if status == "WARN":
+            problems.append(detail)
 
         if problems:
             return "WARN", "; ".join(problems) + ".", evidence
@@ -1500,11 +1633,14 @@ class TestRunner:
         topic = self._capability_topic("velocity_command", "/cmd_vel")
         declared = self.rdcd is not None
         s = self.node.sample_topic(topic, duration_s=1.5, rate_hz=20.0)
+        status, detail = self._rate_check("velocity_command", s)
         evidence = [asdict(Evidence(topic, "sample", s, now_iso()))]
         if not s.get("ok"):
             err = s.get("error", "")
             if "no samples" in err or "no message" in err:
-                return "PASS", "No velocity commands observed; robot is at rest.", evidence
+                if status != "PASS":
+                    return status, detail, evidence
+                return "PASS", "No velocity commands observed during the sampling window.", evidence
             if declared:
                 return "FAIL", f"Declared velocity-command stream unavailable: {err}", evidence
             return "SKIP", f"No usable velocity-command topic ({err}); skipped.", evidence
@@ -1547,7 +1683,9 @@ class TestRunner:
             linear_peak = max(abs(_finite(linear.get(k)) or 0.0) for k in ("x", "y", "z"))
             angular_peak = max(abs(_finite(angular.get(k)) or 0.0) for k in ("x", "y", "z"))
 
-        problems = []
+        if status == "FAIL":
+            return status, detail, evidence
+        problems = [detail] if status == "WARN" else []
         if linear_peak > MAX_CMD_VEL_LINEAR:
             problems.append(f"linear velocity command peak {linear_peak:.2f} m/s exceeds {MAX_CMD_VEL_LINEAR:.1f} m/s")
         if angular_peak > MAX_CMD_VEL_ANGULAR:
@@ -1556,22 +1694,6 @@ class TestRunner:
         if problems:
             return "WARN", "; ".join(problems) + ".", evidence
         return "PASS", f"Velocity commands within bounds (peak {linear_peak:.2f} m/s, {angular_peak:.2f} rad/s).", evidence
-
-    @staticmethod
-    def _peak_suffix(stats: dict[str, Any], *suffixes: str) -> float:
-        """Peak absolute value of any statistic whose path ends with a suffix.
-
-        Suffix matching keeps this robust to message nesting (e.g. odometry's
-        ``twist.twist.linear.x`` vs a bare Twist's ``linear.x``).
-        """
-        best = 0.0
-        for path, v in stats.items():
-            if not isinstance(v, dict) or not any(path.endswith(s) for s in suffixes):
-                continue
-            lo = _finite(v.get("min"))
-            hi = _finite(v.get("max"))
-            best = max(best, abs(lo or 0.0), abs(hi or 0.0))
-        return best
 
     def _test_baseline_health(self) -> tuple[str, str, list[dict[str, Any]]]:
         if self.baseline is None:
@@ -1586,7 +1708,9 @@ class TestRunner:
         if not js.get("ok"):
             return "FAIL", f"Joint-state sampling failed: {js.get('error')}", evidence
         if js.get("samples", 0) >= 2:
-            metrics.append(("joint_states.rate_hz", float(js.get("effective_rate_hz", 0.0) or 0.0)))
+            # Do not compare raw arrival counts to old downsampled baselines.
+            metric = "joint_states.received_rate_hz" if "received_rate_hz" in js else "joint_states.rate_hz"
+            metrics.append((metric, _received_rate(js)))
 
         if self.rdcd is None or self.rdcd.has("imu"):
             imu_topic = self._capability_topic("imu", "/imu/data")
@@ -1621,7 +1745,7 @@ class TestRunner:
             return "SKIP", "No baselinable metrics could be measured.", evidence
 
         # Baselines are per robot so different RDCDs never share statistics.
-        scope = self.rdcd.robot_id if self.rdcd is not None else "generic"
+        scope = self.history.scope
         metrics = [(f"{scope}:{m}", v) for m, v in metrics]
 
         comparisons = [self.baseline.compare(m, v) for m, v in metrics]
@@ -1682,8 +1806,7 @@ class TestRunner:
         declared = self.rdcd is not None
         odom_topic = self._capability_topic("odometry", "/odom")
         imu_topic = self._capability_topic("imu", "/imu/data")
-        odom_s = self.node.sample_topic(odom_topic, duration_s=2.0, rate_hz=10.0)
-        imu_s = self.node.sample_topic(imu_topic, duration_s=2.0, rate_hz=10.0)
+        (odom_s, odom), (imu_s, imu) = self.node.sample_topics((odom_topic, imu_topic), duration_s=2.0, rate_hz=10.0)
         evidence = [
             asdict(Evidence(odom_topic, "sample", odom_s, now_iso())),
             asdict(Evidence(imu_topic, "sample", imu_s, now_iso())),
@@ -1694,8 +1817,13 @@ class TestRunner:
                 return "FAIL", f"{which} stream unavailable in the declared RDCD.", evidence
             return "SKIP", "Odometry/IMU cross-check needs both streams; not discovered in generic mode.", evidence
 
-        odom_last = odom_s.get("last", {}) if isinstance(odom_s.get("last"), dict) else {}
-        imu_last = imu_s.get("last", {}) if isinstance(imu_s.get("last"), dict) else {}
+        clock, pairs = _align(odom, imu)
+        if len(pairs) < 2:
+            return "SKIP", f"Insufficient synchronized odometry/IMU samples ({clock} time).", evidence
+        (ot, odom_last), (it, imu_last) = pairs[-1]
+        evidence.append(asdict(Evidence("alignment", clock, {
+            "pairs": len(pairs), "skew_s": abs(ot - it), "odom": odom_last, "imu": imu_last,
+        }, now_iso())))
         odom_orient = (((odom_last.get("pose") or {}).get("pose") or {}).get("orientation")) or {}
         imu_orient = imu_last.get("orientation") or {}
 
@@ -1744,39 +1872,60 @@ class TestRunner:
     def _test_cmd_vel_vs_motion(self) -> tuple[str, str, list[dict[str, Any]]]:
         cmd_topic = self._capability_topic("velocity_command", "/cmd_vel")
         odom_topic = self._capability_topic("odometry", "/odom")
-        cmd_s = self.node.sample_topic(cmd_topic, duration_s=1.5, rate_hz=20.0)
-        odom_s = self.node.sample_topic(odom_topic, duration_s=1.5, rate_hz=20.0)
+        (cmd_s, cmds), (odom_s, odom) = self.node.sample_topics((cmd_topic, odom_topic), duration_s=1.5, rate_hz=20.0)
         evidence = [
             asdict(Evidence(cmd_topic, "sample", cmd_s, now_iso())),
             asdict(Evidence(odom_topic, "sample", odom_s, now_iso())),
         ]
         if not cmd_s.get("ok"):
             err = cmd_s.get("error", "")
-            if "no samples" in err or "no message" in err:
-                return "PASS", "No velocity commands observed; robot is at rest.", evidence
-            return "FAIL", f"Velocity-command stream unavailable: {err}", evidence
+            if "no samples" not in err and "no message" not in err:
+                return "FAIL", f"Velocity-command stream unavailable: {err}", evidence
 
-        cmd_stats = cmd_s.get("statistics") or {}
-        cmd_linear = self._peak_suffix(cmd_stats, "linear.x", "linear.y", "linear.z")
-        cmd_angular = self._peak_suffix(cmd_stats, "angular.x", "angular.y", "angular.z")
-        cmd_peak = max(cmd_linear, cmd_angular)
+        cmd_type = cmd_s.get("type", "")
+        speeds = [_speeds(m, cmd_type) for _, m in cmds]
+        if None in speeds or (cmd_s.get("ok") and not speeds):
+            return "SKIP", "Velocity command fields unavailable or invalid.", evidence
+        active = any(max(v) >= CMD_VS_MOTION_CMD_THRESHOLD for v in speeds)
+        if not odom_s.get("ok") or not odom:
+            return ("WARN" if active else "SKIP"), "Odometry unavailable to confirm motion.", evidence
 
-        if cmd_peak < CMD_VS_MOTION_CMD_THRESHOLD:
-            return "PASS", "Robot at rest (no meaningful velocity command).", evidence
+        clock, pairs = _align(cmds, odom)
+        evidence.append(asdict(Evidence("alignment", clock, {"pairs": len(pairs)}, now_iso())))
+        if cmds and len(pairs) < 2:
+            return "SKIP", "Insufficient synchronized command/odometry samples.", evidence
+        if not active:
+            observed = [_speeds(m) for _, m in odom]
+            if any(v and max(v) >= CMD_VS_MOTION_MOTION_THRESHOLD for v in observed):
+                return "WARN", "Odometry shows motion without a meaningful velocity command.", evidence
+            if len(observed) < 2 or None in observed:
+                return "SKIP", "Insufficient valid odometry to confirm rest.", evidence
+            return "PASS", "No meaningful command or odometry motion observed.", evidence
 
-        if not odom_s.get("ok"):
-            return "WARN", f"Command peak {cmd_peak:.2f} but odometry unavailable to confirm motion.", evidence
+        cmd_linear = cmd_peak = odom_linear = odom_peak = 0.0
+        stalled_since = previous = None
+        for (t, command), (_, motion) in pairs:
+            requested = _speeds(command, cmd_type)
+            measured = _speeds(motion)
+            if measured is None or requested is None or max(requested) < CMD_VS_MOTION_CMD_THRESHOLD:
+                stalled_since = None
+                continue
+            cmd_linear = max(cmd_linear, requested[0])
+            cmd_peak = max(cmd_peak, *requested)
+            odom_linear = max(odom_linear, measured[0])
+            odom_peak = max(odom_peak, *measured)
+            if max(measured) >= CMD_VS_MOTION_MOTION_THRESHOLD:
+                stalled_since = None
+            elif stalled_since is None or previous is None or t - previous > 2 * MAX_PAIR_SKEW_S:
+                stalled_since = t
+            elif t - stalled_since >= STALL_DURATION_S:
+                return "FAIL", f"Sustained command with no odometry motion for {t - stalled_since:.2f}s.", evidence
+            previous = t
 
-        odom_stats = odom_s.get("statistics") or {}
-        odom_linear = self._peak_suffix(odom_stats, "linear.x", "linear.y", "linear.z")
-        odom_angular = self._peak_suffix(odom_stats, "angular.x", "angular.y", "angular.z")
-        odom_peak = max(odom_linear, odom_angular)
-
+        if not cmd_peak:
+            return "SKIP", "No valid odometry matched active commands.", evidence
         if odom_peak < CMD_VS_MOTION_MOTION_THRESHOLD:
-            return "FAIL", (
-                f"Velocity command peak {cmd_peak:.2f} produced no odometry motion "
-                "(stalled/blocked?)."
-            ), evidence
+            return "SKIP", "Command too brief or sparse to confirm a stall.", evidence
 
         if cmd_linear > CMD_VS_MOTION_CMD_THRESHOLD:
             ratio = odom_linear / cmd_linear
@@ -1812,6 +1961,20 @@ class TestRunner:
         if bad:
             detail = "; ".join(f"{r['capability']}={r['status']}" for r in bad)
             return "FAIL", f"{len(bad)} declared capability(s) missing/type-mismatched: {detail}", evidence
+        # Dedicated stream tests already measure these rates in their sampling window.
+        findings = []
+        for row in rows:
+            name = row["capability"]
+            spec = self.rdcd.get(name)
+            if name in ("joint_states", "imu", "odometry", "velocity_command") or not spec.expected_rate_hz:
+                continue
+            sample = self.node.sample_topic(spec.topic, duration_s=min(30, max(2, 5 / spec.expected_rate_hz)), rate_hz=5)
+            status, detail = self._rate_check(name, sample)
+            evidence.append(asdict(Evidence(spec.topic, "sample", sample, now_iso())))
+            if status != "PASS":
+                findings.append((status, detail))
+        if findings:
+            return max(findings, key=lambda item: self._severity(item[0]))[0], "; ".join(d for _, d in findings), evidence
         return "PASS", f"All {len(rows)} declared capabilities are present with the declared message type.", evidence
 
     def _test_system_health(self) -> tuple[str, str, list[dict[str, Any]]]:
@@ -1837,25 +2000,12 @@ class TestRunner:
                 result, summary, evidence = getattr(self, f"_test_{sid}")()
             sub_results.append({"test_id": sid, "result": result, "summary": summary, "evidence": evidence})
 
-        # Unsupported capabilities (NOT_SUPPORTED) must never drag down the
-        # composite result; only applicable tests participate in aggregation.
-        applicable = [x for x in sub_results if x["result"] != "NOT_SUPPORTED"]
-        if not applicable:
-            overall = "PASS"
-        else:
-            worst = max(applicable, key=lambda x: self._severity(x["result"]))["result"]
-            if worst == "FAIL":
-                overall = "FAIL"
-            elif any(x["result"] == "WARN" for x in applicable):
-                overall = "WARN"
-            else:
-                overall = "PASS"
-
+        verdict = summarize_results(sub_results)
         summary = "; ".join(
             f"{x['test_id']}={'N/A' if x['result'] == 'NOT_SUPPORTED' else x['result']}"
             for x in sub_results
         )
-        return overall, summary, sub_results
+        return verdict["overall"], f"{format_coverage(verdict)}; {summary}", sub_results
 
 
 # ──────────────────────────────────────────────────────────────────────────────
