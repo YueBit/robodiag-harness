@@ -502,6 +502,10 @@ Configuration errors can occur before a report is available; inspect stderr.
 | `ROBODIAG_TF_STALE_S` | `2.0` | A dynamic transform silent this long is stale |
 | `ROBODIAG_RATE_WARN_RATIO` | `0.8` | Warn when observed / expected rate is below this ratio |
 | `ROBODIAG_RATE_FAIL_RATIO` | `0.5` | Fail below this ratio |
+| `ROBODIAG_DEVICE_ID` | `domain-<ROS_DOMAIN_ID>` | Default `--device-id`; scopes history, trends and baselines |
+| `ROBODIAG_NO_BANNER` | unset | Set to `1` to skip the startup animation and title |
+| `ROBODIAG_VERBOSE` | `0` | Set to `1` to show routing and diagnostic traces |
+| `ROBODIAG_DEBUG` | unset | Set to `1` to print tracebacks on command errors |
 | `ROBODIAG_DB` | `~/.robodiag_ros2.db` | History database |
 
 ### Per-robot profiles
@@ -677,15 +681,23 @@ python3 -m pytest -q
 ruff check .
 ```
 
-Install `pytest` and `ruff` for these checks. `test_cli.py` and `test_ros2_sampling.py` additionally require a sourced ROS 2 environment and the CLI dependencies; they skip when `rclpy` is absent.
+Install `pytest` and `ruff` for these checks. `tests/test_cli.py` and `tests/test_ros2_sampling.py` additionally require a sourced ROS 2 environment and the CLI dependencies; they skip when `rclpy` is absent.
 
-`test_core.py` — deterministic test runner, history, Safety Gate.
+`tests/test_core.py` — deterministic test runner, history, Safety Gate.
 
-`test_rdcd.py` — RDCD loading, applicability, runtime availability, `NOT_SUPPORTED` behavior, system-health aggregation, RDCD-aware Safety Gate.
+`tests/test_rdcd.py` — RDCD loading, applicability, runtime availability, `NOT_SUPPORTED` behavior, system-health aggregation, RDCD-aware Safety Gate.
 
-`test_jev.py` — offline routing checks plus optional live TypeSafe tests.
+`tests/test_extras.py` — trend alerts, reports, history isolation, bag analysis, TF and profiles.
 
-`test_request_router.py` — request classification and language handling.
+`tests/test_config.py` — environment and threshold-profile resolution.
+
+`tests/test_jev.py` — offline routing checks plus optional live TypeSafe tests.
+
+`tests/test_request_router.py` — request classification and language handling.
+
+`tests/test_cli.py` — batch CLI, exit codes, `/doctor` and progress output (ROS 2 only).
+
+`tests/test_ros2_sampling.py` — message sampling adapters (ROS 2 only).
 
 ## Design principles
 

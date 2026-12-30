@@ -19,15 +19,18 @@ measurements, and explore what might explain a warning.
 [Quick start](#quick-start) · [Supported robots](#supported-robots) · [AI-assisted diagnostics](#ai-assisted-diagnostics) · [Reference](docs/reference.md) · [Website](https://robodiag.cn)
 
 An IMU topic appears in `ros2 topic list`. Is it actually sending data?
-Here's what a check might look like on a Q1 configured to expect that IMU:
+Here's what a check might look like on a Q1 using the workshop configuration
+(`--rdcd qyro_q1_live`), which expects that IMU:
 
 ```text
 > /healthcheck
 
-Test                   Result          Summary
+Check                  Result          Summary
 battery_health         PASS            Battery telemetry is fresh
 joint_states_health    NOT_SUPPORTED   No joint stream expected in this configuration
 imu_health             FAIL            No IMU samples received in 2 seconds
+
+Overall: FAIL · Coverage: 100% (2/2) · 1 PASS · 1 NOT_SUPPORTED · 1 FAIL
 ```
 
 *Illustrative excerpt, shortened for clarity.* The missing joint stream is
@@ -59,7 +62,7 @@ and prints a summary. `/report html` saves the latest result for each test in
 this session under `~/.robodiag/reports/` and prints the path.
 
 **No live robot?** [Check a recorded bag](#offline-analysis) without ROS 2.
-**No robot topics?** In 0.5.0, run `/doctor` to inspect the ROS environment,
+**No robot topics?** Run `/doctor` to inspect the ROS environment,
 discovery, message packages, RDCD compatibility, and TF clock offsets.
 
 <details>
@@ -162,8 +165,8 @@ New vendor message layouts may also need a decoder.
 `/run velocity_command_health` checks the command stream. It cannot establish
 that the robot is stationary. For that, run `/run cmd_vel_vs_motion`.
 
-In a local ROS 2 Humble simulation with the current source, the command topic
-was silent while odometry reported **0.50 m/s**. The cross-check returned:
+In a local ROS 2 Humble simulation, the command topic was silent while
+odometry reported **0.50 m/s**. The cross-check returned:
 
 ```text
 WARN  Odometry shows motion without a meaningful velocity command.
@@ -179,9 +182,8 @@ leaves the result `SKIP`.
 /sample /joint_states 3 10
 ```
 
-The last argument limits the samples kept for statistics. In the current
-source, a subscriber receiving 500 messages per second can still retain just
-10 samples per second. The **receive rate** measures arrivals here, not what
+The last argument limits the samples kept for statistics. A subscriber
+receiving 500 messages per second can still retain just 10 samples per second. The **receive rate** measures arrivals here, not what
 the publisher sent. See [sampling and time alignment](docs/reference.md#topic-sampling).
 With a declared `expected_rate_hz`, the default thresholds are `WARN` below
 80% and `FAIL` below 50% of the expected rate.
